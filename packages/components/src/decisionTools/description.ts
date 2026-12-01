@@ -20,7 +20,7 @@ export function summarizeDecisionToolDescription(description: string): string {
         const heading = line.match(/^\s*#{1,6}\s+(.+)/)
         if (heading) {
             skipSection =
-                /^(?:(?:examples?|usage examples?|parameters?|arguments?|input schema|output schema|implementation|code|send|receive|handoff|results?|outputs?|returns?)\b|(?:예시|예제|매개변수|구현|실행|결과|출력|반환)(?:\s|$))/i.test(
+                /^(?:(?:examples?|usage examples?|parameters?|arguments?|input schema|output schema|implementation details|source code)\b|(?:code|implementation|handoff|results?|outputs?|returns?)\s*:?\s*$|(?:예시|예제|매개변수|구현 코드)(?:\s|$)|(?:구현|실행 코드|반환 값|출력 형식)\s*$)/i.test(
                     heading[1]
                 )
             continue
@@ -30,7 +30,13 @@ export function summarizeDecisionToolDescription(description: string): string {
             .replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, '')
             .replace(/\s+/g, ' ')
             .trim()
-        if (!text || /^(?:\/\/|[{}[\]]|(?:const|let|var|import|export|return|def|class)\s)/.test(text)) continue
+        if (
+            !text ||
+            /^(?:\/\/|[{}[\]]+[,;]?$|(?:const|let|var)\s+\w+\s*=|import\s.+\sfrom\s|export\s+(?:default|const|function|class|interface|type)\b|return\s+\w+\s*\(|def\s+\w+\s*\(|class\s+\w+\s*[{(:])/.test(
+                text
+            )
+        )
+            continue
         if (/^\|/.test(text)) {
             if (/^\s*\|[\s:|-]+\|\s*$/.test(lines[lineIndex + 1] ?? '')) continue
             const cells = text
@@ -47,7 +53,8 @@ export function summarizeDecisionToolDescription(description: string): string {
         const condition = /\b(?:when|only|requires?|must|unless|trigger|do not|don't|never|not for)\b|필요|경우|조건|때|금지|트리거/i.test(
             text
         )
-        const priority = !hasPurpose ? 3 : condition ? 2 : 1
+        const procedural = /^(?:with use question from chat|preserve |delegate |the child |the examples )/i.test(text)
+        const priority = !hasPurpose ? 3 : procedural ? 0 : condition ? 2 : 1
         hasPurpose = true
         candidates.push({ text, priority, index: candidates.length })
     }

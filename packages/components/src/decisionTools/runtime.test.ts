@@ -133,6 +133,17 @@ test('same plan reuses selection and parallel predictions never share their sele
     expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 
+test('retains executed names case-insensitively like the executor, without treating canonical metadata as an execution alias', async () => {
+    const all = [tool('Actual_Search'), tool('renamed_docs')]
+    setDecisionToolIdentity(all[1], 'canonical_docs', 'docs-id')
+    fetchMock.mockResolvedValue(reply(scores(0, 0)))
+    const runtime = new DecisionToolsRuntime(all, options())
+    expect(await runtime.select('hello', messages, [])).toEqual([])
+    expect(await runtime.select('hello', messages, [{ action: { tool: 'actual_search' } }])).toEqual([all[0]])
+    expect(await runtime.select('hello', messages, [{ action: { tool: 'canonical_docs' } }])).toEqual([all[0]])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
 test('decision payload excludes the system prompt, history, arguments and results without changing main-model messages', async () => {
     fetchMock.mockResolvedValue(reply(scores(0, 1)))
     const history = [

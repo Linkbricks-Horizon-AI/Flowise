@@ -119,7 +119,11 @@ export class DecisionToolsRuntime {
         throwIfAborted(this.options.signal)
         if (this.full) return this.tools
         // Always retain tools already executed, including names remembered by the main model.
-        for (const step of steps) if (this.tools.some((t) => t.name === step.action?.tool)) this.selected.add(step.action.tool)
+        for (const step of steps) {
+            const name = typeof step.action?.tool === 'string' ? step.action.tool.toLowerCase() : undefined
+            const executed = this.tools.find((tool) => tool.name.toLowerCase() === name)
+            if (executed) this.selected.add(executed.name)
+        }
         // The selector sees the same request/catalog on every plan. Reuse its answer instead of
         // making identical calls; executed permitted tools can still widen the visible registry.
         if (this.evaluated) return this.tools.filter((t) => this.selected.has(t.name))

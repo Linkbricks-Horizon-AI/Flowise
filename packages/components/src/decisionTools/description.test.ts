@@ -44,3 +44,42 @@ test('a code-only or empty description does not invent a capability', () => {
     expect(summarizeDecisionToolDescription('```js\nreturn execute()\n```')).toBe('')
     expect(summarizeDecisionToolDescription('')).toBe('')
 })
+
+test('retains bracketed conditions and ordinary prose starting with programming keywords', () => {
+    const description = `[필수 조건] 원본 파일이 있을 때만 사용합니다.
+export the result as PDF when requested.
+import CSV files for analysis.
+class schedules can be looked up with this tool.
+const internalValue = execute()
+return execute()
+{}`
+    const summary = summarizeDecisionToolDescription(description)
+    expect(summary).toContain('[필수 조건] 원본 파일이 있을 때만 사용합니다.')
+    expect(summary).toContain('export the result as PDF when requested.')
+    expect(summary).toContain('import CSV files for analysis.')
+    expect(summary).toContain('class schedules can be looked up with this tool.')
+    expect(summary).not.toMatch(/internalValue|execute\(\)|\{\}/)
+})
+
+test('keeps capability and condition sections whose headings start with procedural words', () => {
+    const description = `# Utility
+## Send email
+Use only when the user explicitly requests sending an email.
+## Code interpreter
+Run calculations when the user needs computed results.
+## Results analysis
+Analyze supplied experiment data.
+## 실행 조건
+첨부한 파일이 필요합니다.
+## 결과 분석 요청 시
+통계 분석이 필요할 때 사용합니다.
+## Code
+SHOULD_NOT_APPEAR`
+    const summary = summarizeDecisionToolDescription(description)
+    expect(summary).toContain('explicitly requests sending an email')
+    expect(summary).toContain('Run calculations')
+    expect(summary).toContain('Analyze supplied experiment data')
+    expect(summary).toContain('첨부한 파일이 필요합니다.')
+    expect(summary).toContain('통계 분석이 필요할 때 사용합니다.')
+    expect(summary).not.toContain('SHOULD_NOT_APPEAR')
+})
