@@ -1,6 +1,6 @@
 import { z } from 'zod/v3'
 import { DynamicStructuredTool } from '@langchain/core/tools'
-import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages'
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages'
 import { DecisionToolsRuntime, DecisionToolsOptions, selectDecisionKey } from './runtime'
 import { readDecisionToolsConfig, setDecisionToolIdentity } from './config'
 
@@ -85,7 +85,8 @@ test('does not invent disabled or disconnected candidates and has no selection c
     expect(await new DecisionToolsRuntime(all, options()).select('compound task', messages, [])).toEqual(all)
     const body = JSON.parse(fetchMock.mock.calls[0][1].body)
     expect(Object.keys(body.questions)).toHaveLength(8)
-    expect(body.questions.t0.instructions).toContain('parameters')
+    expect(body.questions.t0.instructions).not.toContain('parameters')
+    expect(body.state).toEqual({ request: 'compound task' })
 })
 
 test('an empty selection is allowed when no mandatory tool is effective', async () => {
@@ -108,17 +109,17 @@ test.each([undefined, NaN, -1, 2, '0', null])('invalid/missing individual probab
     expect(await new DecisionToolsRuntime(all, options()).select('hi', messages, [])).toEqual([all[0]])
 })
 
-test('new results expand monotonically without changing the executable objects', async () => {
+test('plans reuse the initial selection and retain executed tools without repeating the decision', async () => {
     const all = [tool('search'), tool('docs'), rag()]
-    fetchMock.mockResolvedValueOnce(reply(scores(1, 0, 0))).mockResolvedValueOnce(reply(scores(0, 1, 0)))
+    fetchMock.mockResolvedValueOnce(reply(scores(1, 0, 0)))
     const runtime = new DecisionToolsRuntime(all, options())
     expect(await runtime.select('a compound task', messages, [])).toEqual([all[0], all[2]])
     const steps = [{ action: { tool: 'search' }, observation: 'Need a document' }]
     expect(
         await runtime.select('a compound task', [...messages, new ToolMessage({ content: 'Need a document', tool_call_id: 'one' })], steps)
-    ).toEqual(all)
-    await runtime.select('a compound task', messages, [...steps, { action: { tool: 'docs' }, observation: 'done' }])
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    ).toEqual([all[0], all[2]])
+    expect(await runtime.select('a compound task', messages, [...steps, { action: { tool: 'docs' }, observation: 'done' }])).toEqual(all)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
 })
 
 test('same plan reuses selection and parallel predictions never share their selected sets', async () => {
@@ -132,20 +133,52 @@ test('same plan reuses selection and parallel predictions never share their sele
     expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 
-test('continuation routing retains tool call arguments and result correlation without changing messages', async () => {
+test('decision payload excludes the system prompt, history, arguments and results without changing main-model messages', async () => {
     fetchMock.mockResolvedValue(reply(scores(0, 1)))
     const history = [
+        new SystemMessage('SYSTEM_MUST_STAY_LOCAL'),
         ...messages,
         new AIMessage({ content: '', tool_calls: [{ id: 'call-one', name: 'search', args: { input: 'contract law' } }] }),
         new ToolMessage({ content: 'Create a comparison document from these results', name: 'search', tool_call_id: 'call-one' })
     ]
     const original = JSON.stringify(history)
-    const steps = [{ action: { tool: 'search' }, observation: history[2].content }]
+    const steps = [{ action: { tool: 'search' }, observation: history[3].content }]
     await new DecisionToolsRuntime([tool('search'), tool('docs')], options()).select('compare', history, steps)
-    const state = JSON.parse(fetchMock.mock.calls[0][1].body).state
-    expect(state.conversation[1].tool_calls[0]).toMatchObject({ id: 'call-one', name: 'search', args: { input: 'contract law' } })
-    expect(state.conversation[2]).toMatchObject({ name: 'search', tool_call_id: 'call-one', content: history[2].content })
+    const body = fetchMock.mock.calls[0][1].body
+    expect(JSON.parse(body).state).toEqual({ request: 'compare' })
+    expect(body).not.toMatch(/SYSTEM_MUST_STAY_LOCAL|Compare the contract|contract law|Create a comparison|call-one|tool_calls/)
     expect(JSON.stringify(history)).toBe(original)
+})
+
+test('sends only name and compact description while leaving original descriptions and schemas intact', async () => {
+    const value = new DynamicStructuredTool({
+        name: 'writer',
+        description: 'Use when writing is requested.\n' + 'A long manual paragraph.\n'.repeat(300) + '\n```js\nCODE_MUST_STAY_LOCAL\n```',
+        schema: z.object({ private_parameter: z.string().describe('SCHEMA_MUST_STAY_LOCAL') }),
+        func: async () => 'EXECUTION_CODE_MUST_STAY_LOCAL'
+    })
+    const originalDescription = value.description
+    const originalSchema = value.schema
+    fetchMock.mockResolvedValue(reply(scores(1)))
+    expect(await new DecisionToolsRuntime([value], options()).select('write a report', messages, [])).toEqual([value])
+    const body = fetchMock.mock.calls[0][1].body
+    const entry = JSON.parse(JSON.parse(body).questions.t0.instructions.split('\n').at(-1))
+    expect(Object.keys(entry)).toEqual(['name', 'description'])
+    expect(entry.description.length).toBeLessThanOrEqual(800)
+    expect(body).not.toMatch(/private_parameter|SCHEMA_MUST_STAY_LOCAL|CODE_MUST_STAY_LOCAL|returnDirect|parameters/)
+    expect(value.description).toBe(originalDescription)
+    expect(value.schema).toBe(originalSchema)
+})
+
+test('retains a tool with no routing prose and updates summaries from changed descriptions on the next request', async () => {
+    const codeOnly = tool('code_only')
+    codeOnly.description = '```js\nexecute()\n```'
+    const changed = tool('changed')
+    fetchMock.mockResolvedValue(reply(scores(0, 0)))
+    expect(await new DecisionToolsRuntime([codeOnly, changed], options()).select('hello', messages, [])).toEqual([codeOnly])
+    changed.description = 'Use for the newly added video capability.'
+    await new DecisionToolsRuntime([codeOnly, changed], options()).select('hello', messages, [])
+    expect(fetchMock.mock.calls[1][1].body).toContain('newly added video capability')
 })
 
 test('a newly connected tool is automatically present in the next request catalog', async () => {

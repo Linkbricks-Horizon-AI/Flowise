@@ -1,5 +1,5 @@
 import { BaseChatModel } from '@langchain/core/language_models/chat_models'
-import { AIMessage, AIMessageChunk, BaseMessage } from '@langchain/core/messages'
+import { AIMessage, AIMessageChunk, BaseMessage, HumanMessage } from '@langchain/core/messages'
 import { ChatGenerationChunk } from '@langchain/core/outputs'
 import { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager'
 import { awaitAllCallbacks } from '@langchain/core/callbacks/promises'
@@ -42,6 +42,7 @@ const FINAL = CARD + '\n<!--TOTAL_CONTRIBUTION:{}-->\n<!--CHAT_TITLE:HWP 에디�
 class ScriptedModel extends BaseChatModel {
     responses: AIMessage[] = []
     generated = 0
+    receivedMessages: BaseMessage[][] = []
     bindTools = jest.fn(() => this)
 
     _llmType() {
@@ -56,11 +57,13 @@ class ScriptedModel extends BaseChatModel {
     }
 
     async _generate(_messages: BaseMessage[]) {
+        this.receivedMessages.push(_messages)
         const message = this.next()
         return { generations: [{ text: String(message.content), message }] }
     }
 
     async *_streamResponseChunks(_messages: BaseMessage[], _options: this['ParsedCallOptions'], runManager?: CallbackManagerForLLMRun) {
+        this.receivedMessages.push(_messages)
         const message = this.next()
         const text = String(message.content)
         if (text) await runManager?.handleLLMNewToken(text)
@@ -189,24 +192,44 @@ describe('Decision Tools preserves actual ToolAgent execution contracts', () => 
         expect(f.model.generated).toBe(1)
     })
 
-    it('expands between plans while preserving observations, execution counts and final streaming', async () => {
+    it('reuses selection across plans while preserving observations, execution counts and final streaming', async () => {
         const f = fixture({ order: [SEARCH] })
         const unused = enable(f)
         f.hwp.returnDirect = false
         f.model.responses = [toolCall([SEARCH]), toolCall([HWP]), new AIMessage(FINAL)]
-        global.fetch = jest
-            .fn()
-            .mockResolvedValueOnce(decisionReply([0, 0, 0]))
-            .mockResolvedValueOnce(decisionReply([1, 0, 1]))
+        global.fetch = jest.fn().mockResolvedValueOnce(decisionReply([0, 0, 0]))
         const result = await f.run()
         expect(result.text).toBe(FINAL)
         expect(f.searchCall).toHaveBeenCalledTimes(1)
         expect(f.hwpCall).toHaveBeenCalledTimes(1)
         expect(unused.func).not.toHaveBeenCalled()
         expect(f.model.bindTools).toHaveBeenCalledWith([f.search])
-        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.hwp, f.search, unused])
-        expect(global.fetch).toHaveBeenCalledTimes(2)
+        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.hwp, f.search])
+        expect(global.fetch).toHaveBeenCalledTimes(1)
         expect(f.text()).toBe(FINAL)
+    })
+
+    it('keeps full context and selected tool definitions on the main LLM while sending a compact decision request', async () => {
+        const f = fixture({ order: [HWP], streaming: false })
+        enable(f)
+        f.data.inputs.systemMessage = 'MAIN_SYSTEM_CONTEXT_MUST_REMAIN'
+        f.memory.getChatMessages.mockResolvedValue([new HumanMessage('MAIN_HISTORY_MUST_REMAIN')] as any)
+        f.hwp.description = 'Use @vhwp to open an HWP editor.\n```js\nORIGINAL_TOOL_CODE\n```\n' + 'Long manual.\n'.repeat(300)
+        const originalDescription = f.hwp.description
+        const fetchMock = jest.fn().mockResolvedValue(decisionReply([1, 0, 0]))
+        global.fetch = fetchMock
+        await f.run()
+        const decisionBody = fetchMock.mock.calls[0][1].body
+        expect(JSON.parse(decisionBody).state).toEqual({ request: '@vhwp' })
+        expect(decisionBody).not.toMatch(/MAIN_SYSTEM_CONTEXT_MUST_REMAIN|MAIN_HISTORY_MUST_REMAIN|ORIGINAL_TOOL_CODE|parameters/)
+        const baseline = fixture({ order: [HWP], streaming: false })
+        baseline.data.inputs.systemMessage = f.data.inputs.systemMessage
+        baseline.memory.getChatMessages.mockResolvedValue([new HumanMessage('MAIN_HISTORY_MUST_REMAIN')] as any)
+        await baseline.run()
+        expect(f.model.receivedMessages).toEqual(baseline.model.receivedMessages)
+        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.hwp, f.search])
+        expect(f.hwp.description).toBe(originalDescription)
+        expect(f.hwpCall).toHaveBeenCalledTimes(1)
     })
 
     it('executes a permitted hidden tool remembered by the LLM without repeating it', async () => {
