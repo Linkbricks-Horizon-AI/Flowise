@@ -1,4 +1,5 @@
 import { Request } from 'express'
+import { decisionToolsRunOptions } from '../services/decision-tools'
 import * as path from 'path'
 import { DataSource } from 'typeorm'
 import { v4 as uuidv4 } from 'uuid'
@@ -764,6 +765,9 @@ export const executeFlow = async ({
 
         /*** Prepare run params ***/
         const runParams = {
+            ...decisionToolsRunOptions(appDataSource, chatflow, incomingInput, signal, (metric) => {
+                logger.debug('[DecisionTools] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
+            }),
             orgId,
             workspaceId,
             subscriptionId,

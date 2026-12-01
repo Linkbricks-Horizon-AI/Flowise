@@ -34,7 +34,10 @@ const getScheduleTriggerLogs = (id, params) => client.get(`/chatflows/${id}/sche
 
 const deleteScheduleTriggerLogs = (id, logIds) => client.delete(`/chatflows/${id}/schedule/trigger-logs`, { data: { logIds } })
 
+const updateDecisionTools = (id, body) => client.patch(`/chatflows/${id}/decision-tools`, body)
+
 export default {
+    updateDecisionTools,
     getAllChatflows,
     getAllAgentflows,
     getSpecificChatflow,

@@ -2,7 +2,7 @@ import { flatten } from 'lodash'
 import { BaseMessage } from '@langchain/core/messages'
 import { ChatPromptValue } from '@langchain/core/prompt_values'
 import { ChainValues } from '@langchain/core/utils/types'
-import { Runnable, RunnableSequence } from '@langchain/core/runnables'
+import { Runnable, RunnableLambda, RunnableSequence } from '@langchain/core/runnables'
 import { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import { ChatPromptTemplate, MessagesPlaceholder, HumanMessagePromptTemplate, PromptTemplate } from '@langchain/core/prompts'
 import { formatToOpenAIToolMessages } from '@langchain/classic/agents/format_scratchpad/openai_tools'
@@ -21,6 +21,9 @@ import { streamDirectToolReturn } from '../../../src/directToolReturn'
 import { Moderation, checkInputs, streamResponse } from '../../moderation/Moderation'
 import { formatResponse } from '../../outputparsers/OutputParserHelpers'
 import { addImagesToMessages, llmSupportsVision } from '../../../src/multiModalUtils'
+import { DecisionToolsRuntime, DecisionToolsOptions } from '../../../src/decisionTools/runtime'
+import { projectDecisionToolContext, validateDecisionToolContext } from '../../../src/decisionTools/manifest'
+import { getDecisionToolName } from '../../../src/decisionTools/config'
 
 class ToolAgent_Agents implements INode {
     label: string
@@ -133,7 +136,12 @@ class ToolAgent_Agents implements INode {
             }
         }
 
-        const executor = await prepareAgent(nodeData, options, { sessionId: this.sessionId, chatId: options.chatId, input })
+        const executor = await prepareAgent(nodeData, options, {
+            sessionId: this.sessionId,
+            chatId: options.chatId,
+            input,
+            decisionTools: options.decisionTools
+        })
 
         const loggerHandler = new ConsoleCallbackHandler(options.logger, options?.orgId)
         const callbacks = await additionalCallbacks(nodeData, options)
@@ -159,7 +167,10 @@ class ToolAgent_Agents implements INode {
                 allCallbacks.push(customStreamingHandler)
             }
 
-            res = await executor.invoke({ input }, { callbacks: allCallbacks })
+            res = await executor.invoke(
+                { input },
+                { callbacks: allCallbacks, ...(options.decisionTools && { signal: options.decisionTools.signal }) }
+            )
             if (res.sourceDocuments) {
                 if (sseStreamer) {
                     sseStreamer.streamSourceDocumentsEvent(chatId, flatten(res.sourceDocuments))
@@ -187,7 +198,10 @@ class ToolAgent_Agents implements INode {
                 allCallbacks.push(customStreamingHandler)
             }
 
-            res = await executor.invoke({ input }, { callbacks: allCallbacks })
+            res = await executor.invoke(
+                { input },
+                { callbacks: allCallbacks, ...(options.decisionTools && { signal: options.decisionTools.signal }) }
+            )
             if (res.sourceDocuments) {
                 sourceDocuments = res.sourceDocuments
             }
@@ -250,12 +264,13 @@ class ToolAgent_Agents implements INode {
 const prepareAgent = async (
     nodeData: INodeData,
     options: ICommonObject,
-    flowObj: { sessionId?: string; chatId?: string; input?: string }
+    flowObj: { sessionId?: string; chatId?: string; input?: string; decisionTools?: DecisionToolsOptions }
 ) => {
     const model = nodeData.inputs?.model as BaseChatModel
     const maxIterations = nodeData.inputs?.maxIterations as string
     const memory = nodeData.inputs?.memory as FlowiseMemory
     let systemMessage = nodeData.inputs?.systemMessage as string
+    const originalSystemMessage = systemMessage
     let tools = nodeData.inputs?.tools
     tools = flatten(tools).filter((t: any) => t != null)
     const memoryKey = memory.memoryKey ? memory.memoryKey : 'chat_history'
@@ -328,7 +343,7 @@ const prepareAgent = async (
         modelWithTools = model.bindTools(tools)
     }
 
-    const runnableAgent = RunnableSequence.from([
+    let runnableAgent = RunnableSequence.from([
         {
             [inputKey]: (i: { input: string; steps: ToolsAgentStep[] }) => i.input,
             agent_scratchpad: (i: { input: string; steps: ToolsAgentStep[] }) => formatToOpenAIToolMessages(i.steps),
@@ -343,6 +358,61 @@ const prepareAgent = async (
         modelWithTools,
         new ToolCallingAgentOutputParser()
     ])
+
+    // Only run() opts in, after moderation. init() and OFF keep the original runnable and registry.
+    if (flowObj.decisionTools) {
+        const decisionOptions = flowObj.decisionTools
+        const validManifest =
+            typeof originalSystemMessage === 'string' && !chatPromptTemplate?.promptMessages?.length
+                ? validateDecisionToolContext(
+                      originalSystemMessage,
+                      decisionOptions.manifest,
+                      new Set(tools.flatMap((t: any) => [t.name, getDecisionToolName(t)]))
+                  )
+                : undefined
+        const runtime = new DecisionToolsRuntime(tools, {
+            ...decisionOptions,
+            requiredToolNames: validManifest?.ranges.filter((r) => r.required === true).flatMap((r) => r.toolNames)
+        })
+        runnableAgent = RunnableSequence.from([
+            {
+                [inputKey]: (i: { input: string; steps: ToolsAgentStep[] }) => i.input,
+                agent_scratchpad: (i: { input: string; steps: ToolsAgentStep[] }) => formatToOpenAIToolMessages(i.steps),
+                [memoryKey]: async () => (await memory.getChatMessages(flowObj.sessionId, true, prependMessages)) ?? [],
+                ...promptVariables,
+                decisionInput: (i: { input: string; steps: ToolsAgentStep[] }) => i.input,
+                decisionSteps: (i: { input: string; steps: ToolsAgentStep[] }) => i.steps
+            },
+            RunnableLambda.from(async (values, config) => {
+                const originalValue = await prompt.invoke(values, config)
+                const visibleTools = await runtime.select(values.decisionInput, originalValue.toChatMessages(), values.decisionSteps)
+                let selectedValue = originalValue
+                if (!chatPromptTemplate?.promptMessages?.length && typeof originalSystemMessage === 'string') {
+                    const projected = projectDecisionToolContext(
+                        originalSystemMessage,
+                        decisionOptions.manifest,
+                        runtime.getSelectedNames(),
+                        runtime.getAllowedNames()
+                    )
+                    if (projected !== originalSystemMessage) {
+                        const selectedPrompt = ChatPromptTemplate.fromMessages([
+                            ['system', transformBracesWithColon(projected)],
+                            ...prompt.promptMessages.slice(1)
+                        ])
+                        selectedValue = await selectedPrompt.invoke(values, config)
+                    }
+                }
+                const bound = visibleTools.length ? model.bindTools!(visibleTools) : model
+                // Returning a runnable preserves LangChain's stream traversal. Calling invoke() here
+                // would buffer the final model's tokens and break the existing SSE callbacks.
+                return RunnableSequence.from([
+                    () => withToolAvailabilityMessage(selectedValue.toChatMessages(), visibleTools.length > 0),
+                    bound
+                ])
+            }),
+            new ToolCallingAgentOutputParser()
+        ])
+    }
 
     const executor = AgentExecutor.fromAgentAndTools({
         agent: runnableAgent,

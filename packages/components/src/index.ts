@@ -21,3 +21,7 @@ export * from './textToSpeech'
 export { tracingEnvEnabled } from './tracingEnv'
 export * from './utils'
 export * from './validator'
+
+export * from './decisionTools/config'
+export * from './decisionTools/runtime'
+export * from './decisionTools/manifest'

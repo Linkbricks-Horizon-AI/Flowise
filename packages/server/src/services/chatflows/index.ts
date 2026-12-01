@@ -1,3 +1,4 @@
+import { mutateApiConfig, parseApiConfig, preserveDecisionTools } from '../decision-tools'
 import { randomBytes } from 'crypto'
 import { ICommonObject, removeFolderFromStorage } from 'flowise-components'
 import { StatusCodes } from 'http-status-codes'
@@ -356,6 +357,11 @@ const saveChatflow = async (
     subscriptionId: string,
     usageCacheManager: UsageCacheManager
 ): Promise<any> => {
+    if (newChatFlow.apiConfig) {
+        const config = parseApiConfig(newChatFlow.apiConfig)
+        delete config.decisionTools
+        newChatFlow.apiConfig = JSON.stringify(config)
+    }
     validateChatflowType(newChatFlow.type)
     const appServer = getRunningExpressApp()
 
@@ -494,10 +500,23 @@ const updateChatflow = async (
             throw new InternalFlowiseError(StatusCodes.BAD_REQUEST, `Invalid chatbotConfig: ${message}`)
         }
     }
+    const requestedApiConfig = updateChatFlow.apiConfig
+    const parsedRequestedApiConfig = requestedApiConfig !== undefined ? parseApiConfig(requestedApiConfig) : undefined
     const newDbChatflow = appServer.AppDataSource.getRepository(ChatFlow).merge(chatflow, updateChatFlow)
     newDbChatflow.workspaceId = workspaceId // defense-in-depth: use trusted param, not chatflow.workspaceId (merge mutates in-place)
     await _checkAndUpdateDocumentStoreUsage(newDbChatflow, workspaceId)
-    const dbResponse = await appServer.AppDataSource.getRepository(ChatFlow).save(newDbChatflow)
+    // apiConfig is managed separately so a stale canvas save cannot resurrect an old ON setting.
+    const { apiConfig: _apiConfig, ...withoutApiConfig } = newDbChatflow
+    const saved = await appServer.AppDataSource.getRepository(ChatFlow).save(withoutApiConfig)
+    let dbResponse = saved
+    if (parsedRequestedApiConfig) {
+        dbResponse = await mutateApiConfig(appServer.AppDataSource, chatflow.id, workspaceId, (current) =>
+            preserveDecisionTools(current, parsedRequestedApiConfig)
+        )
+    } else {
+        const current = await appServer.AppDataSource.getRepository(ChatFlow).findOneBy({ id: chatflow.id, workspaceId })
+        if (current) dbResponse.apiConfig = current.apiConfig
+    }
 
     // Check if the flow is agentflow and if it has a schedule node, if yes then notify the beat to sync the schedule
     if (dbResponse.type === EnumChatflowType.AGENTFLOW) {

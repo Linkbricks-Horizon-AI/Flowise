@@ -590,6 +590,19 @@ async function replaceDuplicateIdsForExecution(queryRunner: QueryRunner, origina
 }
 
 function reduceSpaceForChatflowFlowData(chatflows: ChatFlow[]) {
+    for (const flow of chatflows) {
+        if (!flow.apiConfig) continue
+        try {
+            const config = JSON.parse(flow.apiConfig)
+            if (config?.decisionTools) {
+                config.decisionTools = { ...config.decisionTools, enabled: false, credentialId: '', revision: 0 }
+                flow.apiConfig = JSON.stringify(config)
+            }
+        } catch {
+            /* Existing import validation remains responsible for malformed data. */
+        }
+    }
+
     return chatflows.map((chatflow) => {
         return { ...chatflow, flowData: JSON.stringify(JSON.parse(chatflow.flowData)) }
     })

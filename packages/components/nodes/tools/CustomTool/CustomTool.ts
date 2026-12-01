@@ -4,6 +4,7 @@ import { DynamicStructuredTool } from './core'
 import { z } from 'zod/v3'
 import { DataSource } from 'typeorm'
 import { SecureZodSchemaParser } from '../../../src/secureZodParser'
+import { setDecisionToolIdentity } from '../../../src/decisionTools/config'
 
 class CustomTool_Tools implements INode {
     label: string
@@ -156,6 +157,7 @@ class CustomTool_Tools implements INode {
             dynamicStructuredTool.setVariables(variables)
             dynamicStructuredTool.setFlowObject(flow)
             dynamicStructuredTool.returnDirect = customToolReturnDirect
+            setDecisionToolIdentity(dynamicStructuredTool, tool.name, tool.id)
 
             return dynamicStructuredTool
         } catch (e) {

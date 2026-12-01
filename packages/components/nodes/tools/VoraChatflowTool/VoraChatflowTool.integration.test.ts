@@ -86,10 +86,32 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
     let toolExecutions = 0
     let childModels: FixtureModel[] = []
     let requests: any[] = []
+    let parentDecision = false
+    let childDecision = false
+    let decisionCalls: string[] = []
+    const originalFetch = global.fetch
+    const decisionOptions = (workflowId: string) => ({
+        config: { version: 1, enabled: true, modelName: workflowId + '/decisions', credentialId: 'fixture', revision: 1 },
+        workflowId,
+        loadApiKeys: async () => 'fixture-decision-key'
+    })
     const previousSecurity = process.env.HTTP_SECURITY_CHECK
     const previousDeny = process.env.HTTP_DENY_LIST
 
     beforeAll(async () => {
+        global.fetch = (async (url: any, init: any) => {
+            if (String(url) === 'https://openrouter.ai/api/alpha/decisions') {
+                const body = JSON.parse(init.body)
+                decisionCalls.push(body.model)
+                return {
+                    ok: true,
+                    json: async () => ({
+                        answers: Object.fromEntries(Object.keys(body.questions).map((key) => [key, { type: 'noul', noul: 1 }]))
+                    })
+                } as any
+            }
+            return originalFetch(url, init)
+        }) as typeof fetch
         // Local fixture only. Restore the process environment when the test ends.
         process.env.HTTP_SECURITY_CHECK = 'false'
         process.env.HTTP_DENY_LIST = ''
@@ -130,7 +152,8 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
                         shouldStreamResponse: body.streaming,
                         sseStreamer: body.streaming ? childStreamer : undefined,
                         chatId: body.chatId,
-                        chatflowid: CHILD
+                        chatflowid: CHILD,
+                        ...(childDecision && { decisionTools: decisionOptions('child') })
                     }
                 )
                 if (body.streaming) {
@@ -149,6 +172,7 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
     })
 
     afterAll(async () => {
+        global.fetch = originalFetch
         server.closeAllConnections()
         await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
         if (previousSecurity === undefined) delete process.env.HTTP_SECURITY_CHECK
@@ -158,6 +182,9 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
     })
 
     beforeEach(() => {
+        parentDecision = false
+        childDecision = false
+        decisionCalls = []
         toolExecutions = 0
         childModels = []
         requests = []
@@ -208,7 +235,8 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
                 shouldStreamResponse: streaming,
                 sseStreamer: streaming ? streamer((event, chatId, data) => events.push({ event, chatId, data })) : undefined,
                 chatId: `parent-${user}`,
-                chatflowid: 'parent'
+                chatflowid: 'parent',
+                ...(parentDecision && { decisionTools: decisionOptions('parent') })
             }
         )
         await awaitAllCallbacks()
@@ -223,6 +251,25 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
                 .join('')
         }
     }
+
+    it.each([
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true]
+    ])('Decision settings are independent: parent=%s, child=%s', async (parent, child) => {
+        parentDecision = parent
+        childDecision = child
+        childDirect = false
+        const f = await run(false, true)
+        expect(f.result.text).toBe(PARENT_ANSWER)
+        expect(f.text).toBe(PARENT_ANSWER)
+        expect(toolExecutions).toBe(1)
+        expect(decisionCalls).toEqual([...(parent ? ['parent/decisions'] : []), ...(child ? ['child/decisions'] : [])])
+        expect(requests[0].body.overrideConfig).not.toHaveProperty('decisionTools')
+        expect(requests[0].body.overrideConfig).not.toHaveProperty('decisionToolContext')
+        expect(requests[0].body.overrideConfig).not.toHaveProperty('selectedIds')
+    })
 
     it.each([
         [false, true, true],

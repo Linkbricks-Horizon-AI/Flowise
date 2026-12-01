@@ -1,3 +1,4 @@
+import { updateDecisionTools as saveDecisionTools } from '../../services/decision-tools'
 import { NextFunction, Request, Response } from 'express'
 import { StatusCodes } from 'http-status-codes'
 import { QueryRunner } from 'typeorm'
@@ -182,6 +183,18 @@ const saveChatflow = async (req: Request, res: Response, next: NextFunction) => 
         )
 
         return res.json(apiResponse)
+    } catch (error) {
+        next(error)
+    }
+}
+
+const updateDecisionTools = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const workspaceId = req.user?.activeWorkspaceId
+        if (!workspaceId) throw new InternalFlowiseError(StatusCodes.NOT_FOUND, 'Workspace not found')
+        await chatflowsService.getChatflowById(req.params.id, workspaceId)
+        const result = await saveDecisionTools(getRunningExpressApp().AppDataSource, req.params.id, workspaceId, req.body)
+        return res.json(result)
     } catch (error) {
         next(error)
     }
@@ -438,6 +451,7 @@ const toggleScheduleEnabled = async (req: Request, res: Response, next: NextFunc
 }
 
 export default {
+    updateDecisionTools,
     checkIfChatflowIsValidForStreaming,
     checkIfChatflowIsValidForUploads,
     deleteChatflow,

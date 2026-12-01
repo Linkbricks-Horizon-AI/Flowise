@@ -7,6 +7,7 @@ import { DynamicTool } from '@langchain/core/tools'
 import { IServerSideEventStreamer } from '../../../src/Interface'
 import { AgentExecutor, ARTIFACTS_PREFIX, SOURCE_DOCUMENTS_PREFIX } from '../../../src/agents'
 import { markTransparentTool } from '../../../src/transparentTool'
+import { setDecisionToolIdentity } from '../../../src/decisionTools/config'
 
 const { nodeClass: ToolAgent } = require('./ToolAgent')
 const { nodeClass: ConversationalAgent } = require('../ConversationalAgent/ConversationalAgent')
@@ -138,6 +139,112 @@ function fixture({
                 .join('')
     }
 }
+
+describe('Decision Tools preserves actual ToolAgent execution contracts', () => {
+    const originalFetch = global.fetch
+    const decisionReply = (values: number[]) => ({
+        ok: true,
+        json: async () => ({
+            answers: {
+                context_complete: { type: 'noul', noul: 1 },
+                ...Object.fromEntries(values.map((noul, i) => ['t' + i, { type: 'noul', noul }]))
+            }
+        })
+    })
+    const enable = (f: ReturnType<typeof fixture>) => {
+        setDecisionToolIdentity(f.search, SEARCH, 'rag-db-id')
+        const unused = new DynamicTool({ name: 'unused_tool', description: 'Unrelated capability', func: jest.fn(async () => 'unused') })
+        f.data.inputs.tools.push(unused)
+        Object.assign(f.options, {
+            decisionTools: {
+                config: { version: 1, enabled: true, modelName: 'vendor/decisions', credentialId: 'credential', revision: 1 },
+                workflowId: 'flow-1',
+                sessionId: 'session-1',
+                loadApiKeys: jest.fn(async () => 'test-key')
+            }
+        })
+        return unused
+    }
+    afterEach(() => {
+        global.fetch = originalFetch
+    })
+
+    it.each([true, false])('keeps Return Direct, output, usage and memory identical, streaming=%s', async (streaming) => {
+        const baseline = fixture({ order: [HWP], streaming })
+        const expected = await baseline.run()
+        const f = fixture({ order: [HWP], streaming })
+        enable(f)
+        const fetchMock = jest.fn().mockResolvedValue(decisionReply([1, 0, 0]))
+        global.fetch = fetchMock
+        expect(await f.run()).toEqual(expected)
+        expect(f.text()).toBe(baseline.text())
+        expect(f.events.filter((e) => ['usedTools', 'sourceDocuments', 'artifacts'].includes(e.event))).toEqual(
+            baseline.events.filter((e) => ['usedTools', 'sourceDocuments', 'artifacts'].includes(e.event))
+        )
+        expect(f.memory.addChatMessages.mock.calls).toEqual(baseline.memory.addChatMessages.mock.calls)
+        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.hwp, f.search])
+        expect(f.hwpCall).toHaveBeenCalledTimes(1)
+        expect(f.searchCall).not.toHaveBeenCalled()
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(f.model.generated).toBe(1)
+    })
+
+    it('expands between plans while preserving observations, execution counts and final streaming', async () => {
+        const f = fixture({ order: [SEARCH] })
+        const unused = enable(f)
+        f.hwp.returnDirect = false
+        f.model.responses = [toolCall([SEARCH]), toolCall([HWP]), new AIMessage(FINAL)]
+        global.fetch = jest
+            .fn()
+            .mockResolvedValueOnce(decisionReply([0, 0, 0]))
+            .mockResolvedValueOnce(decisionReply([1, 0, 1]))
+        const result = await f.run()
+        expect(result.text).toBe(FINAL)
+        expect(f.searchCall).toHaveBeenCalledTimes(1)
+        expect(f.hwpCall).toHaveBeenCalledTimes(1)
+        expect(unused.func).not.toHaveBeenCalled()
+        expect(f.model.bindTools).toHaveBeenCalledWith([f.search])
+        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.hwp, f.search, unused])
+        expect(global.fetch).toHaveBeenCalledTimes(2)
+        expect(f.text()).toBe(FINAL)
+    })
+
+    it('executes a permitted hidden tool remembered by the LLM without repeating it', async () => {
+        const f = fixture({ order: [HWP] })
+        enable(f)
+        global.fetch = jest.fn().mockResolvedValue(decisionReply([0, 0, 0]))
+        const result = await f.run()
+        expect(result.text).toBe(CARD)
+        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.search])
+        expect(f.hwpCall).toHaveBeenCalledTimes(1)
+        expect(f.model.generated).toBe(1)
+    })
+
+    it('ON then OFF on the same node/model does not retain the old selection', async () => {
+        const f = fixture({ order: [HWP] })
+        const unused = enable(f)
+        global.fetch = jest.fn().mockResolvedValue(decisionReply([1, 0, 0]))
+        await f.run()
+        delete (f.options as any).decisionTools
+        f.model.responses = [new AIMessage('Hello')]
+        await f.run()
+        expect(f.model.bindTools).toHaveBeenLastCalledWith([f.hwp, f.search, unused])
+        expect(global.fetch).toHaveBeenCalledTimes(1)
+    })
+
+    it('provider failure preserves parallel tool calls and existing return selection', async () => {
+        const baseline = fixture({ order: [HWP, SEARCH] })
+        const expected = await baseline.run()
+        const f = fixture({ order: [HWP, SEARCH] })
+        enable(f)
+        global.fetch = jest.fn().mockRejectedValue(new Error('provider failed'))
+        expect(await f.run()).toEqual(expected)
+        expect(f.hwpCall).toHaveBeenCalledTimes(1)
+        expect(f.searchCall).toHaveBeenCalledTimes(1)
+        expect(f.text()).toBe(baseline.text())
+        expect(global.fetch).toHaveBeenCalledTimes(1)
+    })
+})
 
 describe('ToolAgent direct result streaming and persistence', () => {
     it.each([true, false])('hides a Vora wrapper while keeping direct output and child quota records, streaming=%s', async (streaming) => {

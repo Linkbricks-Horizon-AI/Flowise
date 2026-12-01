@@ -36,6 +36,7 @@ import FollowUpPrompts from '@/ui-component/extended/FollowUpPrompts'
 import FileUpload from '@/ui-component/extended/FileUpload'
 import PostProcessing from '@/ui-component/extended/PostProcessing'
 import McpServer from '@/ui-component/extended/McpServer'
+import DecisionTools from '@/ui-component/extended/DecisionTools'
 
 const CONFIGURATION_GROUPS = [
     {
@@ -111,6 +112,13 @@ const CONFIGURATION_GROUPS = [
         label: 'Advanced',
         sections: [
             {
+                label: 'Decision Tools',
+                id: 'decisionTools',
+                icon: IconAdjustments,
+                description: 'Select relevant tools for each request',
+                hideInAgentFlow: true
+            },
+            {
                 label: 'Analytics',
                 id: 'analyseChatflow',
                 icon: IconChartBar,
@@ -151,6 +159,8 @@ function getSectionStatus(sectionId, chatflow) {
     }
 
     switch (sectionId) {
+        case 'decisionTools':
+            return apiConfig?.decisionTools?.enabled === true
         case 'rateLimit':
             return apiConfig?.rateLimit?.status === true
         case 'allowedDomains':
@@ -249,6 +259,8 @@ const ChatflowConfigurationDialog = ({ show, isAgentCanvas, dialogProps, onCance
     const renderContent = () => {
         const props = { dialogProps }
         switch (currentSection) {
+            case 'decisionTools':
+                return <DecisionTools />
             case 'rateLimit':
                 return <RateLimit {...props} hideTitle />
             case 'allowedDomains':
