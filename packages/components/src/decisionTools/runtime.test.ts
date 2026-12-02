@@ -89,9 +89,18 @@ test('does not invent disabled or disconnected candidates and has no selection c
     expect(body.state).toEqual({ request: 'compound task' })
 })
 
-test('an empty selection is allowed when no mandatory tool is effective', async () => {
+test('an empty selection restores the effective tools once without executing them', async () => {
+    const all = [tool('search'), tool('docs')]
+    const calls = all.map((value) => jest.spyOn(value, 'call'))
+    const metric = jest.fn()
     fetchMock.mockResolvedValue(reply(scores(0, 0)))
-    expect(await new DecisionToolsRuntime([tool('search'), tool('docs')], options()).select('hi', messages, [])).toEqual([])
+    const runtime = new DecisionToolsRuntime(all, options({ onMetric: metric }))
+    expect(await runtime.select('hi', messages, [])).toBe(all)
+    expect(await runtime.select('hi', messages, [])).toBe(all)
+    expect(runtime.getSelectedNames()).toEqual(runtime.getAllowedNames())
+    expect(metric).toHaveBeenCalledWith(expect.objectContaining({ fallback: 'empty-selection' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    calls.forEach((call) => expect(call).not.toHaveBeenCalled())
 })
 
 test('keeps explicit editor markers and server-required routing candidates despite low scores', async () => {
@@ -103,10 +112,31 @@ test('keeps explicit editor markers and server-required routing candidates despi
     expect(await runtime.select('@voraword 문서 생성', messages, [])).toEqual([all[0], all[1]])
 })
 
-test.each([undefined, NaN, -1, 2, '0', null])('invalid/missing individual probability %p retains its tool', async (value) => {
-    fetchMock.mockResolvedValue(reply({ t0: { type: 'noul', noul: value }, t1: { type: 'noul', noul: 0 } }))
+test.each([undefined, NaN, Infinity, -1, 2, '0', null])(
+    'invalid/missing individual probability %p restores all effective tools',
+    async (value) => {
+        fetchMock.mockResolvedValue(reply({ t0: { type: 'noul', noul: value }, t1: { type: 'noul', noul: 0 } }))
+        const all = [tool('search'), tool('docs')]
+        expect(await new DecisionToolsRuntime(all, options()).select('hi', messages, [])).toBe(all)
+    }
+)
+
+test.each([undefined, null, [], {}, { type: 'bool', noul: 0 }, { type: 'noul', noul: 0, refusal: 'cannot classify' }])(
+    'a malformed or refused tool answer %p invalidates the selection',
+    async (answer) => {
+        const all = [tool('search'), tool('docs'), tool('calendar')]
+        fetchMock.mockResolvedValue(reply({ ...scores(1, 0, 0), t1: answer }))
+        const runtime = new DecisionToolsRuntime(all, options())
+        expect(await runtime.select('query', messages, [])).toBe(all)
+        expect(await runtime.select('query', messages, [{ action: { tool: 'search' } }])).toBe(all)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+    }
+)
+
+test('a refused context answer restores all tools even if it contains a numeric score', async () => {
     const all = [tool('search'), tool('docs')]
-    expect(await new DecisionToolsRuntime(all, options()).select('hi', messages, [])).toEqual([all[0]])
+    fetchMock.mockResolvedValue(reply({ ...scores(1, 0), context_complete: { type: 'noul', noul: 1, refusal: 'cannot classify' } }))
+    expect(await new DecisionToolsRuntime(all, options()).select('query', messages, [])).toBe(all)
 })
 
 test('plans reuse the initial selection and retain executed tools without repeating the decision', async () => {
@@ -122,6 +152,18 @@ test('plans reuse the initial selection and retain executed tools without repeat
     expect(fetchMock).toHaveBeenCalledTimes(1)
 })
 
+test.each(['No matching documents', '{"status":"failed"}', 'Success'])(
+    'a business observation %s does not trigger full fallback',
+    async (observation) => {
+        const all = [tool('search'), tool('docs'), tool('calendar')]
+        fetchMock.mockResolvedValue(reply(scores(1, 1, 0)))
+        const runtime = new DecisionToolsRuntime(all, options())
+        expect(await runtime.select('query', messages, [])).toEqual(all.slice(0, 2))
+        expect(await runtime.select('query', messages, [{ action: { tool: 'search' }, observation }])).toEqual(all.slice(0, 2))
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+    }
+)
+
 test('same plan reuses selection and parallel predictions never share their selected sets', async () => {
     const all = [tool('search'), tool('docs')]
     fetchMock.mockResolvedValueOnce(reply(scores(1, 0))).mockResolvedValueOnce(reply(scores(0, 1)))
@@ -134,13 +176,13 @@ test('same plan reuses selection and parallel predictions never share their sele
 })
 
 test('retains executed names case-insensitively like the executor, without treating canonical metadata as an execution alias', async () => {
-    const all = [tool('Actual_Search'), tool('renamed_docs')]
+    const all = [tool('Actual_Search'), tool('renamed_docs'), tool('selected_tool')]
     setDecisionToolIdentity(all[1], 'canonical_docs', 'docs-id')
-    fetchMock.mockResolvedValue(reply(scores(0, 0)))
+    fetchMock.mockResolvedValue(reply(scores(0, 0, 1)))
     const runtime = new DecisionToolsRuntime(all, options())
-    expect(await runtime.select('hello', messages, [])).toEqual([])
-    expect(await runtime.select('hello', messages, [{ action: { tool: 'actual_search' } }])).toEqual([all[0]])
-    expect(await runtime.select('hello', messages, [{ action: { tool: 'canonical_docs' } }])).toEqual([all[0]])
+    expect(await runtime.select('hello', messages, [])).toEqual([all[2]])
+    expect(await runtime.select('hello', messages, [{ action: { tool: 'actual_search' } }])).toEqual([all[0], all[2]])
+    expect(await runtime.select('hello', messages, [{ action: { tool: 'canonical_docs' } }])).toEqual([all[0], all[2]])
     expect(fetchMock).toHaveBeenCalledTimes(1)
 })
 
@@ -231,6 +273,16 @@ test('abort cancels provider work and never resumes with fallback', async () => 
     await expect(runtime.select('query', messages, [])).rejects.toMatchObject({ name: 'AbortError' })
 })
 
+test('caller cancellation wins over a late successful provider response', async () => {
+    const controller = new AbortController()
+    fetchMock.mockImplementation(async () => {
+        controller.abort()
+        return reply(scores(0, 0))
+    })
+    const runtime = new DecisionToolsRuntime([tool('search'), tool('docs')], options({ signal: controller.signal }))
+    await expect(runtime.select('query', messages, [])).rejects.toMatchObject({ name: 'AbortError' })
+})
+
 test('a timeout consumes one prediction budget then permanently falls back', async () => {
     jest.useFakeTimers()
     try {
@@ -238,15 +290,57 @@ test('a timeout consumes one prediction budget then permanently falls back', asy
             (_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('timeout'))))
         )
         const all = [tool('search')]
-        const runtime = new DecisionToolsRuntime(all, options())
+        const metric = jest.fn()
+        const runtime = new DecisionToolsRuntime(all, options({ onMetric: metric }))
         const pending = runtime.select('query', messages, [])
         await jest.advanceTimersByTimeAsync(2001)
         expect(await pending).toBe(all)
         await runtime.select('query', messages, [{ action: { tool: 'search' } }])
         expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(metric).toHaveBeenCalledWith(expect.objectContaining({ fallback: 'timeout' }))
     } finally {
         jest.useRealTimers()
     }
+})
+
+test('a response arriving after the deadline is discarded even if the provider ignored abort', async () => {
+    jest.useFakeTimers()
+    try {
+        fetchMock.mockImplementation(async () => {
+            jest.setSystemTime(Date.now() + 2001)
+            return reply(scores(1, 0))
+        })
+        const all = [tool('search'), tool('docs')]
+        expect(await new DecisionToolsRuntime(all, options()).select('query', messages, [])).toBe(all)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+    } finally {
+        jest.useRealTimers()
+    }
+})
+
+test.each([
+    [401, 1],
+    [429, 2],
+    [503, 2]
+])('HTTP %s restores all effective tools after at most %s bounded provider attempts', async (status, attempts) => {
+    const all = [tool('search'), tool('docs')]
+    fetchMock.mockResolvedValue({ ok: false, status, body: { cancel: jest.fn() } })
+    const runtime = new DecisionToolsRuntime(all, options())
+    expect(await runtime.select('query', messages, [])).toBe(all)
+    expect(await runtime.select('query', messages, [])).toBe(all)
+    expect(fetchMock).toHaveBeenCalledTimes(attempts)
+})
+
+test('invalid JSON in a successful HTTP response restores all effective tools', async () => {
+    const all = [tool('search'), tool('docs')]
+    fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => {
+            throw new SyntaxError('Invalid JSON')
+        }
+    })
+    expect(await new DecisionToolsRuntime(all, options()).select('query', messages, [])).toBe(all)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
 })
 
 test('199-tool batches evaluate every candidate with no top-K truncation', async () => {
@@ -262,6 +356,15 @@ test('199-tool batches evaluate every candidate with no top-K truncation', async
         )
     })
     expect(await new DecisionToolsRuntime(all, options()).select('whole task', messages, [])).toEqual(all)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test('an invalid later batch restores the whole effective registry, not only that batch', async () => {
+    const all = Array.from({ length: 200 }, (_, i) => tool('tool_' + i))
+    fetchMock.mockResolvedValueOnce(reply(scores(1, ...Array(198).fill(0)))).mockResolvedValueOnce(reply())
+    const runtime = new DecisionToolsRuntime(all, options())
+    expect(await runtime.select('query', messages, [])).toBe(all)
+    expect(await runtime.select('query', messages, [])).toBe(all)
     expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 

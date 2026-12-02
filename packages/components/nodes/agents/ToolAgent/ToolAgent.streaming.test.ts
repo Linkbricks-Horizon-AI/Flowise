@@ -267,6 +267,38 @@ describe('Decision Tools preserves actual ToolAgent execution contracts', () => 
         expect(f.text()).toBe(baseline.text())
         expect(global.fetch).toHaveBeenCalledTimes(1)
     })
+
+    it.each([
+        ['empty-selection', true],
+        ['empty-selection', false],
+        ['partial-response', true],
+        ['partial-response', false]
+    ] as const)('fallback on %s preserves the OFF messages, direct return and execution counts, streaming=%s', async (mode, streaming) => {
+        const baseline = fixture({ order: [HWP], streaming })
+        enable(baseline)
+        delete (baseline.options as any).decisionTools
+        const f = fixture({ order: [HWP], streaming })
+        const unused = enable(f)
+        // An empty selection is meaningful only without an effective mandatory RAG candidate.
+        if (mode === 'empty-selection') {
+            baseline.data.inputs.tools = baseline.data.inputs.tools.filter((t) => t !== baseline.search)
+            f.data.inputs.tools = f.data.inputs.tools.filter((t) => t !== f.search)
+        }
+        const fetchMock = jest.fn().mockResolvedValue(decisionReply(mode === 'empty-selection' ? [0, 0] : [0]))
+        global.fetch = fetchMock
+        const expected = await baseline.run()
+        expect(fetchMock).not.toHaveBeenCalled()
+        expect(await f.run()).toEqual(expected)
+        expect(f.model.bindTools).toHaveBeenLastCalledWith(f.data.inputs.tools)
+        expect(f.model.receivedMessages).toEqual(baseline.model.receivedMessages)
+        expect(f.memory.addChatMessages.mock.calls).toEqual(baseline.memory.addChatMessages.mock.calls)
+        expect(f.text()).toBe(baseline.text())
+        expect(f.hwpCall).toHaveBeenCalledTimes(1)
+        expect(f.searchCall).not.toHaveBeenCalled()
+        expect(unused.func).not.toHaveBeenCalled()
+        expect(f.model.generated).toBe(1)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
 })
 
 describe('ToolAgent direct result streaming and persistence', () => {

@@ -3,7 +3,7 @@ import { DecisionToolsConfig, getDecisionToolName, hasDecisionToolIdentity } fro
 import { summarizeDecisionToolDescription } from './description'
 
 const PERSONAL_RAG = 'vora_tool_knowledge_base_myfolder'
-const POLICY_VERSION = '2'
+const POLICY_VERSION = '3'
 const BUDGET_MS = 2000
 const QUESTIONS_PER_BATCH = 199 // one additional question checks whether context is sufficient
 const counters = new Map<string, number>()
@@ -43,6 +43,17 @@ function throwIfAborted(signal?: AbortSignal): void {
         error.name = 'AbortError'
         throw error
     }
+}
+
+function isProbabilityAnswer(answer: any): answer is { type: 'noul'; noul: number } {
+    return (
+        answer?.type === 'noul' &&
+        !answer.refusal &&
+        typeof answer.noul === 'number' &&
+        Number.isFinite(answer.noul) &&
+        answer.noul >= 0 &&
+        answer.noul <= 1
+    )
 }
 
 /** No global/Redis selection cache; one instance belongs to exactly one prediction. */
@@ -180,33 +191,20 @@ export class DecisionToolsRuntime {
                     }
                 })
                 const result = await this.request({ model: this.options.config.modelName, state, questions }, started)
+                // A late response must not revive a cancelled prediction or outlive the decision budget.
+                throwIfAborted(this.options.signal)
+                if (this.spentMs + Date.now() - started >= BUDGET_MS) return this.fallback('timeout')
                 const answers = result?.answers
                 if (!answers || typeof answers !== 'object' || Array.isArray(answers)) return this.fallback('invalid-response')
                 const complete = answers.context_complete
-                if (
-                    complete?.type !== 'noul' ||
-                    typeof complete.noul !== 'number' ||
-                    !Number.isFinite(complete.noul) ||
-                    complete.noul < 0.8 ||
-                    complete.noul > 1
-                ) {
-                    return this.fallback('incomplete-context')
-                }
-                batch.forEach((tool, i) => {
+                if (!isProbabilityAnswer(complete)) return this.fallback('invalid-response')
+                if (complete.noul < 0.8) return this.fallback('incomplete-context')
+                for (let i = 0; i < batch.length; i++) {
                     const answer = answers['t' + (offset + i)]
-                    const p = answer?.noul
-                    if (
-                        answer?.type !== 'noul' ||
-                        answer.refusal ||
-                        typeof p !== 'number' ||
-                        !Number.isFinite(p) ||
-                        p < 0 ||
-                        p > 1 ||
-                        p >= 0.1
-                    ) {
-                        this.selected.add(tool.name)
-                    }
-                })
+                    // A partial/refused response cannot safely justify excluding any eligible tool.
+                    if (!isProbabilityAnswer(answer)) return this.fallback('invalid-response')
+                    if (answer.noul >= 0.1) this.selected.add(batch[i].name)
+                }
                 const usage = result.usage
                 this.metric({
                     inputTokens: Number(usage?.input_tokens) || 0,
@@ -221,12 +219,13 @@ export class DecisionToolsRuntime {
                 })
             }
             const selected = this.tools.filter((t) => this.selected.has(t.name))
+            if (!selected.length) return this.fallback('empty-selection')
             if (selected.length === this.tools.length) this.full = true
             this.metric({ selectedCount: selected.length, decisionMs: this.spentMs + Date.now() - started })
             return selected
         } catch {
             throwIfAborted(this.options.signal)
-            return this.fallback('provider-unavailable')
+            return this.fallback(this.spentMs + Date.now() - started >= BUDGET_MS ? 'timeout' : 'provider-unavailable')
         } finally {
             this.spentMs += Date.now() - started
         }
