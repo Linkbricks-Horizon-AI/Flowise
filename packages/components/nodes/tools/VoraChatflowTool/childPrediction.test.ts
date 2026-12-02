@@ -28,6 +28,24 @@ describe('permission-filtered parent variables and explicit child settings', () 
         })
     })
 
+    it.each([undefined, null, '', '   '])('keeps the parent session when the explicit child session is empty: %j', (sessionId) => {
+        expect(childOverrideConfig({ sessionId }, { user_id: 'user' }, 'parent').sessionId).toBe('parent')
+    })
+
+    it.each([false, 0, 123, {}, []])('rejects an invalid explicit child session instead of silently creating one: %j', (sessionId) => {
+        expect(() => childOverrideConfig({ sessionId }, { user_id: 'user' }, 'parent')).toThrow('sessionId must be a string')
+    })
+
+    it.each([undefined, '', '   '])('rejects a missing effective session: %j', (sessionId) => {
+        expect(() => childOverrideConfig({}, { user_id: 'user' }, sessionId)).toThrow('requires a non-empty sessionId')
+    })
+
+    it('allows an explicit session without a parent session and does not mutate the override', () => {
+        const explicit = Object.freeze({ sessionId: 'explicit' })
+        expect(childOverrideConfig(explicit, { user_id: 'user' }).sessionId).toBe('explicit')
+        expect(explicit.sessionId).toBe('explicit')
+    })
+
     it.each([undefined, null, '', '   ', 123, {}, []])('rejects invalid parent identity %j', (user_id) => {
         expect(() => childOverrideConfig({ vars: { user_id: 'fallback' } }, { user_id })).toThrow('parent request user_id')
     })
@@ -55,7 +73,7 @@ describe('permission-filtered parent variables and explicit child settings', () 
     })
 
     it('leaves malformed quota JSON handling to existing tool policy', () => {
-        expect(childOverrideConfig({}, { user_id: 'user', tool_usage: '{bad' }).vars.tool_usage).toBe('{bad')
+        expect(childOverrideConfig({}, { user_id: 'user', tool_usage: '{bad' }, 'parent').vars.tool_usage).toBe('{bad')
     })
 
     it.each(['{bad', '[]', 4, [], { vars: 'invalid' }, { vars: [] }, { vars: null }])('rejects invalid child settings %j', (override) => {

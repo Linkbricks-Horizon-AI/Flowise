@@ -108,7 +108,7 @@ describe('Vora node calls', () => {
 
     it('forwards the parent identity and quota even when Require User ID is OFF', async () => {
         fetchMock.mockResolvedValue(jsonResponse())
-        await (await create({ requireUserId: false })).call({ input: 'query' })
+        await (await create({ requireUserId: false })).call({ input: 'query' }, undefined, undefined, flow())
         expect(bodyAt().overrideConfig.vars).toEqual({ user_id: 'user-A', tool_usage: '{"child_code":0}' })
     })
 
@@ -126,7 +126,7 @@ describe('Vora node calls', () => {
         [{}, 'model question']
     ])('preserves input selection priority: %j', async (settings, question) => {
         fetchMock.mockResolvedValue(jsonResponse())
-        await (await create(settings)).call({ input: 'model question' })
+        await (await create(settings)).call({ input: 'model question' }, undefined, undefined, flow())
         expect(bodyAt().question).toBe(question)
     })
 
@@ -150,6 +150,37 @@ describe('Vora node calls', () => {
         await tool.call({ input: 'two' }, undefined, undefined, flow())
         expect(bodyAt(0).overrideConfig.sessionId).not.toBe(bodyAt(1).overrideConfig.sessionId)
         expect(bodyAt(0).overrideConfig.vars.user_id).toBe(bodyAt(1).overrideConfig.vars.user_id)
+    })
+
+    it.each(['', '   ', null])('retains the parent session on the wire for an empty child override: %j', async (sessionId) => {
+        fetchMock.mockResolvedValue(jsonResponse())
+        await (await create({ overrideConfig: { sessionId } })).call({ input: 'query' }, undefined, undefined, flow())
+        expect(bodyAt().overrideConfig.sessionId).toBe('parent-session')
+        expect(bodyAt().chatId).not.toBe('parent-chat')
+    })
+
+    it.each(['', '   ', null])('keeps Start New Session explicit when its saved override is empty: %j', async (sessionId) => {
+        fetchMock.mockResolvedValue(jsonResponse())
+        await (
+            await create({ startNewSession: true, overrideConfig: { sessionId } })
+        ).call({ input: 'query' }, undefined, undefined, flow())
+        expect(bodyAt().overrideConfig.sessionId).toMatch(/^[0-9a-f-]{36}$/)
+        expect(bodyAt().overrideConfig.sessionId).not.toBe('parent-session')
+    })
+
+    it.each([undefined, { chatId: 'parent-chat' }, { chatId: 'parent-chat', sessionId: '' }, { sessionId: '   ' }])(
+        'does not send a child request without an effective session: %j',
+        async (context) => {
+            const tool = await create()
+            await expect(tool.call({ input: 'query' }, undefined, undefined, context)).rejects.toThrow('requires a non-empty sessionId')
+            expect(fetchMock).not.toHaveBeenCalled()
+        }
+    )
+
+    it('allows deliberate new-session calls without an inherited context', async () => {
+        fetchMock.mockResolvedValue(jsonResponse())
+        await (await create({ startNewSession: true })).call({ input: 'query' })
+        expect(bodyAt().overrideConfig.sessionId).toMatch(/^[\da-f-]{36}$/)
     })
 
     it('forwards only answer tokens, keeps final usage snapshots, and never ends the parent stream', async () => {
@@ -207,6 +238,8 @@ describe('Vora node calls', () => {
         const b = await create({ vars: { user_id: 'B', tool_usage: '{"b":9}' } })
         const first = flow(),
             second = flow()
+        first.sessionId = 'session-A'
+        second.sessionId = 'session-B'
         expect(
             await Promise.all([
                 a.call({ input: 'one' }, undefined, undefined, first),
@@ -215,16 +248,17 @@ describe('Vora node calls', () => {
         ).toEqual(['A', 'B'])
         expect(first.usedTools![0]).toMatchObject({ tool: 'A', toolOutput: 'one' })
         expect(second.usedTools![0]).toMatchObject({ tool: 'B', toolOutput: 'two' })
+        expect([bodyAt(0).overrideConfig.sessionId, bodyAt(1).overrideConfig.sessionId]).toEqual(['session-A', 'session-B'])
     })
 
     it('passes cancellation to fetch and does not send an already cancelled request', async () => {
         const controller = new AbortController()
         fetchMock.mockResolvedValue(jsonResponse())
         const tool = await create()
-        await tool.call({ input: 'query' }, { signal: controller.signal })
+        await tool.call({ input: 'query' }, { signal: controller.signal }, undefined, flow())
         expect(fetchMock.mock.calls[0][1]!.signal).toBe(controller.signal)
         controller.abort()
-        await expect(tool.call({ input: 'query' }, { signal: controller.signal })).rejects.toThrow('aborted')
+        await expect(tool.call({ input: 'query' }, { signal: controller.signal }, undefined, flow())).rejects.toThrow('aborted')
         expect(fetchMock).toHaveBeenCalledTimes(1)
     })
 

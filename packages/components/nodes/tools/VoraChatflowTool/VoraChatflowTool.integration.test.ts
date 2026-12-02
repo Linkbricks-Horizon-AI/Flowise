@@ -266,6 +266,7 @@ describe('parent ToolAgent → real prediction HTTP → child ToolAgent', () => 
         expect(f.text).toBe(PARENT_ANSWER)
         expect(toolExecutions).toBe(1)
         expect(decisionCalls).toEqual([...(parent ? ['parent/decisions'] : []), ...(child ? ['child/decisions'] : [])])
+        expect(requests[0].body.overrideConfig.sessionId).toBe('session-user-A')
         expect(requests[0].body.overrideConfig).not.toHaveProperty('decisionTools')
         expect(requests[0].body.overrideConfig).not.toHaveProperty('decisionToolContext')
         expect(requests[0].body.overrideConfig).not.toHaveProperty('selectedIds')

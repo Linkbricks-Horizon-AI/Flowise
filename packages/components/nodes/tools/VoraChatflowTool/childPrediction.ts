@@ -40,11 +40,24 @@ export function childOverrideConfig(
         throw new Error('Vora Chatflow Tool Override Config and its vars must be JSON objects.')
     }
 
+    const explicitSessionId = override.sessionId
+    if (explicitSessionId != null && typeof explicitSessionId !== 'string') {
+        throw new Error('Vora Chatflow Tool sessionId must be a string when provided.')
+    }
+    // Empty UI values must not erase the parent session. A valid explicit child
+    // session (or the UUID supplied by Start New Session) keeps its existing priority.
+    const childSessionId = typeof explicitSessionId === 'string' && explicitSessionId.trim() ? explicitSessionId : sessionId
+    if (typeof childSessionId !== 'string' || !childSessionId.trim()) {
+        throw new Error(
+            'Vora Chatflow Tool requires a non-empty sessionId. Preserve the parent session, set a child session, or enable Start New Session.'
+        )
+    }
+
     // Copy only the current, permission-filtered request variables. Node IDs are workflow-local;
     // never copy the parent's toolEnabled map or infer tool identity from those IDs.
     return {
-        sessionId,
         ...override,
+        sessionId: childSessionId,
         // An anonymous test must not inherit a saved/workspace user's identity.
         vars: { ...override.vars, user_id: hasUserId ? parent.user_id : '', tool_usage: parent.tool_usage ?? '' }
     }
