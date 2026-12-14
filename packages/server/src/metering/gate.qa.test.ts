@@ -173,7 +173,8 @@ describe('QA4 FK-U13 로그에 민감 값이 없다', () => {
         try {
             process.env.ENABLE_METERING = 'true'
             process.env.METERING_STAGE = 'GATE'
-            process.env.METERING_REDIS_URL = `redis://:pw-secret@127.0.0.1:${(server.address() as net.AddressInfo).port}`
+            process.env.METERING_REDIS_URL_STG = `redis://:pw-secret@127.0.0.1:${(server.address() as net.AddressInfo).port}`
+            process.env.METERING_REDIS_URL_PRD = process.env.METERING_REDIS_URL_STG
             process.env.METERING_CLIENTS = clientsJson
             mockMetering.getConfig.mockImplementation(real.getConfig)
             mockMetering.admit.mockImplementation(real.admit)

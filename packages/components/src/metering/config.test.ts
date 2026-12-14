@@ -4,7 +4,8 @@ const HASH = `sha256:${'a'.repeat(64)}`
 const good = {
     ENABLE_METERING: 'true',
     METERING_STAGE: 'HOLD',
-    METERING_REDIS_URL: 'redis://localhost:6379',
+    METERING_REDIS_URL_STG: 'redis://dev-kv:6379',
+    METERING_REDIS_URL_PRD: 'redis://prod-kv:6379',
     METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
 }
 
@@ -23,7 +24,8 @@ describe('metering config (FK-U01)', () => {
 
     it('is on for a complete HOLD / GATE configuration', () => {
         const hold = getConfig(good)
-        expect(hold).toMatchObject({ enabled: true, stage: 'HOLD', redisUrl: 'redis://localhost:6379' })
+        expect(hold).toMatchObject({ enabled: true, stage: 'HOLD' })
+        expect(hold.redisUrls).toEqual({ 'm:stg': 'redis://dev-kv:6379', 'm:prd': 'redis://prod-kv:6379' })
         expect(hold.clients.vora).toEqual({ keyHashes: [HASH], metered: true })
         expect(getConfig({ ...good, METERING_STAGE: 'GATE' })).toMatchObject({ enabled: true, stage: 'GATE' })
     })
@@ -32,8 +34,12 @@ describe('metering config (FK-U01)', () => {
         ['ENABLE_METERING not exactly true', { ENABLE_METERING: '1' }],
         ['ENABLE_METERING uppercase', { ENABLE_METERING: 'TRUE' }],
         ['ENABLE_METERING false', { ENABLE_METERING: 'false' }],
-        ['URL missing', { METERING_REDIS_URL: undefined }],
-        ['URL blank', { METERING_REDIS_URL: '  ' }],
+        ['both URLs missing', { METERING_REDIS_URL_STG: undefined, METERING_REDIS_URL_PRD: undefined }],
+        ['both URLs blank', { METERING_REDIS_URL_STG: '  ', METERING_REDIS_URL_PRD: '' }],
+        [
+            'only the old single-URL name',
+            { METERING_REDIS_URL_STG: undefined, METERING_REDIS_URL_PRD: undefined, METERING_REDIS_URL: 'redis://x:6379' }
+        ],
         ['stage unknown', { METERING_STAGE: 'EVENTS' }],
         ['stage lowercase', { METERING_STAGE: 'hold' }],
         ['stage missing', { METERING_STAGE: undefined }],
@@ -49,12 +55,30 @@ describe('metering config (FK-U01)', () => {
     })
 
     it('never falls back to REDIS_URL / REDIS_HOST for the metering connection', () => {
-        const env = { ...good, METERING_REDIS_URL: undefined, REDIS_URL: 'redis://queue:6379', REDIS_HOST: 'queue' }
+        const env = {
+            ...good,
+            METERING_REDIS_URL_STG: undefined,
+            METERING_REDIS_URL_PRD: undefined,
+            REDIS_URL: 'redis://queue:6379',
+            REDIS_HOST: 'queue'
+        }
         const cfg = getConfig(env as NodeJS.ProcessEnv)
         expect(cfg.enabled).toBe(false)
-        expect(cfg.redisUrl).toBe('')
+        expect(cfg.redisUrls).toEqual({})
         const only = getConfig({ REDIS_URL: 'redis://queue:6379', ENABLE_METERING: 'true' })
         expect(only.enabled).toBe(false)
+    })
+
+    it('maps each environment to its own Redis; one URL alone is enough to turn on', () => {
+        expect(getConfig({ ...good, METERING_REDIS_URL_PRD: undefined }).redisUrls).toEqual({ 'm:stg': 'redis://dev-kv:6379' })
+        expect(getConfig({ ...good, METERING_REDIS_URL_STG: ' ', METERING_REDIS_URL_PRD: ' redis://prod-kv:6379 ' }).redisUrls).toEqual({
+            'm:prd': 'redis://prod-kv:6379'
+        })
+    })
+
+    it('re-reads the URLs when either env changes', () => {
+        expect(getConfig(good).redisUrls['m:prd']).toBe('redis://prod-kv:6379')
+        expect(getConfig({ ...good, METERING_REDIS_URL_PRD: 'redis://prod-kv-2:6379' }).redisUrls['m:prd']).toBe('redis://prod-kv-2:6379')
     })
 
     it('warns once per distinct misconfiguration when explicitly enabled, never with secrets', () => {
@@ -62,7 +86,7 @@ describe('metering config (FK-U01)', () => {
         getConfig(bad)
         getConfig(bad)
         expect(warn).toHaveBeenCalledTimes(1)
-        expect(JSON.stringify(warn.mock.calls)).not.toContain('localhost')
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('kv')
         getConfig({ ...good, METERING_STAGE: 'X' })
         expect(warn).toHaveBeenCalledTimes(2)
     })

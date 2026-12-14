@@ -80,7 +80,13 @@ const logged = () =>
         .join('\n')
 
 const setUrl = (url: string, clients = CLIENTS) => {
-    Object.assign(process.env, { ENABLE_METERING: 'true', METERING_STAGE: 'HOLD', METERING_REDIS_URL: url, METERING_CLIENTS: clients })
+    Object.assign(process.env, {
+        ENABLE_METERING: 'true',
+        METERING_STAGE: 'HOLD',
+        METERING_REDIS_URL_STG: url,
+        METERING_REDIS_URL_PRD: url,
+        METERING_CLIENTS: clients
+    })
     resetConfigState()
     closeRedis()
 }
@@ -92,7 +98,8 @@ beforeEach(() => {
 afterEach(() => {
     closeRedis()
     spies.forEach((s) => s.mockRestore())
-    for (const k of ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL', 'METERING_CLIENTS']) delete process.env[k]
+    for (const k of ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL_STG', 'METERING_REDIS_URL_PRD', 'METERING_CLIENTS'])
+        delete process.env[k]
 })
 
 const drive = async () => {

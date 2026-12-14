@@ -9,10 +9,17 @@ export interface MeteringConfig {
     enabled: boolean
     stage: MeteringStage
     clients: { vora?: ClientRule }
-    redisUrl: string
+    /** 키 접두어(ns) → 차감 Redis 주소. 표에 없는 ns 의 요청은 Redis 에 닿지 않고 통과한다. */
+    redisUrls: Readonly<Record<string, string>>
 }
 
-const DISABLED: MeteringConfig = { enabled: false, stage: 'HOLD', clients: {}, redisUrl: '' }
+const DISABLED: MeteringConfig = { enabled: false, stage: 'HOLD', clients: {}, redisUrls: {} }
+// 환경마다 다른 Redis 를 쓴다(스테이징 = 개발 KV, 운영 = 운영 KV). ns 는 VORA 가 보낸 헤더 `k` 의 `m:{env}`.
+// 이름을 고정해 읽는다 — env 전체를 훑으면 호출마다 비용이 env 크기에 비례한다.
+const REDIS_URL_ENVS = [
+    ['m:stg', 'METERING_REDIS_URL_STG'],
+    ['m:prd', 'METERING_REDIS_URL_PRD']
+] as const
 const KEY_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/
 
 const warned = new Set<string>()
@@ -46,9 +53,13 @@ function resolve(env: NodeJS.ProcessEnv): MeteringConfig {
         return DISABLED
     }
     // 큐·캐시용 REDIS_URL / REDIS_HOST 로는 절대 대체하지 않는다.
-    const redisUrl = env.METERING_REDIS_URL?.trim()
-    if (!redisUrl) {
-        warnOnce('METERING_REDIS_URL is missing')
+    const redisUrls: Record<string, string> = {}
+    for (const [ns, name] of REDIS_URL_ENVS) {
+        const url = env[name]?.trim()
+        if (url) redisUrls[ns] = url
+    }
+    if (Object.keys(redisUrls).length === 0) {
+        warnOnce('METERING_REDIS_URL_STG and METERING_REDIS_URL_PRD are both missing')
         return DISABLED
     }
     const clients = parseClients(env.METERING_CLIENTS)
@@ -56,7 +67,7 @@ function resolve(env: NodeJS.ProcessEnv): MeteringConfig {
         warnOnce('METERING_CLIENTS is missing or invalid')
         return DISABLED
     }
-    return { enabled: true, stage, clients, redisUrl }
+    return { enabled: true, stage, clients, redisUrls }
 }
 
 let memo: { raw: string; value: MeteringConfig } | undefined
@@ -64,7 +75,7 @@ let memo: { raw: string; value: MeteringConfig } | undefined
 /** env 는 읽는 시점에 해석한다 — 모듈 적재 시점에는 dotenv 가 아직 안 돌았을 수 있다. */
 export function getConfig(env: NodeJS.ProcessEnv = process.env): MeteringConfig {
     if (env.ENABLE_METERING !== 'true') return DISABLED
-    const raw = JSON.stringify([env.METERING_STAGE, env.METERING_REDIS_URL, env.METERING_CLIENTS])
+    const raw = JSON.stringify([env.METERING_STAGE, ...REDIS_URL_ENVS.map(([, name]) => env[name]), env.METERING_CLIENTS])
     if (memo?.raw === raw) return memo.value
     const value = resolve(env)
     memo = { raw, value }

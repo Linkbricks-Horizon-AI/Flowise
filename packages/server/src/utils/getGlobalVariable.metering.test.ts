@@ -4,7 +4,8 @@ const runtime = (name: string) => ({ id: name, name, type: 'runtime', value: '' 
 const saved = { ...process.env }
 
 beforeEach(() => {
-    process.env.METERING_REDIS_URL = 'redis://secret-host:6379'
+    process.env.METERING_REDIS_URL_STG = 'redis://secret-stg:6379'
+    process.env.METERING_REDIS_URL_PRD = 'redis://secret-prd:6379'
     process.env.METERING_CLIENTS = '{"vora":{}}'
     process.env.SOME_OTHER_VAR = 'visible'
     process.env.metering_lower = 'lower-secret'
@@ -27,11 +28,13 @@ describe('FK-U14 대소문자·경계', () => {
 describe('FK-U14 METERING_ runtime 변수는 흐름 작성자에게 숨긴다', () => {
     it('METERING_* 는 값이 있어도 빈 문자열, 다른 이름은 그대로', async () => {
         const vars: any = await getGlobalVariable(undefined, [
-            runtime('METERING_REDIS_URL'),
+            runtime('METERING_REDIS_URL_STG'),
+            runtime('METERING_REDIS_URL_PRD'),
             runtime('METERING_CLIENTS'),
             runtime('SOME_OTHER_VAR')
         ])
-        expect(vars.METERING_REDIS_URL).toBe('')
+        expect(vars.METERING_REDIS_URL_STG).toBe('')
+        expect(vars.METERING_REDIS_URL_PRD).toBe('')
         expect(vars.METERING_CLIENTS).toBe('')
         expect(vars.SOME_OTHER_VAR).toBe('visible')
     })

@@ -107,7 +107,8 @@ describe('stalled Redis (connection open, no replies)', () => {
         Object.assign(process.env, {
             ENABLE_METERING: 'true',
             METERING_STAGE: 'HOLD',
-            METERING_REDIS_URL: `redis://127.0.0.1:${fake.port}`,
+            METERING_REDIS_URL_STG: `redis://127.0.0.1:${fake.port}`,
+            METERING_REDIS_URL_PRD: `redis://127.0.0.1:${fake.port}`,
             METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
         })
         resetConfigState()
@@ -121,7 +122,8 @@ describe('stalled Redis (connection open, no replies)', () => {
         nowSpy.mockRestore()
         closeRedis()
         await fake.close()
-        for (const k of ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL', 'METERING_CLIENTS']) delete process.env[k]
+        for (const k of ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL_STG', 'METERING_REDIS_URL_PRD', 'METERING_CLIENTS'])
+            delete process.env[k]
     })
 
     it('1000 calls: the outstanding command queue is bounded, the client is retired, then calls fail open immediately (cooldown), then it recovers', async () => {

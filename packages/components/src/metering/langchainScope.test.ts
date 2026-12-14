@@ -15,7 +15,8 @@ const HASH = `sha256:${'a'.repeat(64)}`
 const ENV = {
     ENABLE_METERING: 'true',
     METERING_STAGE: 'HOLD',
-    METERING_REDIS_URL: 'redis://localhost:6379',
+    METERING_REDIS_URL_STG: 'redis://localhost:6379',
+    METERING_REDIS_URL_PRD: 'redis://localhost:6379',
     METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
 }
 const ctx: MeteringRuntimeContext = {

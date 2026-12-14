@@ -5,6 +5,11 @@ interface MockCommand {
 const mockCtor: { url: string; opts: Record<string, unknown> }[] = []
 const mockCommands: MockCommand[] = []
 let mockHang = false
+// 이 주소의 연결만 응답하지 않는다(환경별 장애 격리 확인용).
+const mockHangUrls = new Set<string>()
+const mockDisconnected: string[] = []
+// 이 주소의 연결은 준비되지 않은 채 멈춘다.
+const mockSlowConnectUrls = new Set<string>()
 let mockReply: unknown = undefined
 let mockHmget: unknown[] = ['k'.repeat(32), 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vora']
 const mockHandlers: Record<string, ((...a: unknown[]) => void)[]> = {}
@@ -12,7 +17,9 @@ const mockHandlers: Record<string, ((...a: unknown[]) => void)[]> = {}
 jest.mock('ioredis', () => {
     class FakeRedis {
         status = 'wait'
+        private readonly url: string
         constructor(url: string, opts: Record<string, unknown>) {
+            this.url = url
             mockCtor.push({ url, opts })
         }
         on(event: string, cb: (...a: unknown[]) => void) {
@@ -20,16 +27,21 @@ jest.mock('ioredis', () => {
             return this
         }
         connect() {
+            if (mockSlowConnectUrls.has(this.url)) {
+                this.status = 'connecting'
+                return new Promise(() => undefined)
+            }
             this.status = 'ready'
             return Promise.resolve()
         }
         disconnect() {
             this.status = 'end'
+            mockDisconnected.push(this.url)
         }
         defineCommand(name: string) {
             ;(this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
                 mockCommands.push({ name, args })
-                if (mockHang) return new Promise(() => undefined)
+                if (mockHang || mockHangUrls.has(this.url)) return new Promise(() => undefined)
                 if (mockReply !== undefined) return Promise.resolve(mockReply)
                 return Promise.resolve(name === 'meterCall' ? ['OK', 1] : ['ADMITTED', 'c'.repeat(32)])
             }
@@ -47,16 +59,27 @@ import { admit, closeRedis, getCounters, lookupChild, recordCall, resetCounters 
 
 const HASH = `sha256:${'a'.repeat(64)}`
 const URL = 'redis://metering-host:6379'
+const STG_URL = 'redis://dev-kv:6379'
+const PRD_URL = 'redis://prod-kv:6379'
 const setEnv = (extra: Record<string, string> = {}) => {
     Object.assign(process.env, {
         ENABLE_METERING: 'true',
         METERING_STAGE: 'HOLD',
-        METERING_REDIS_URL: URL,
+        METERING_REDIS_URL_STG: URL,
+        METERING_REDIS_URL_PRD: URL,
         METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } }),
         ...extra
     })
 }
-const ENV_KEYS = ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL', 'METERING_CLIENTS', 'REDIS_URL', 'REDIS_HOST']
+const ENV_KEYS = [
+    'ENABLE_METERING',
+    'METERING_STAGE',
+    'METERING_REDIS_URL_STG',
+    'METERING_REDIS_URL_PRD',
+    'METERING_CLIENTS',
+    'REDIS_URL',
+    'REDIS_HOST'
+]
 
 const admitArgs = (ns: unknown) => ({
     ns: ns as string,
@@ -89,11 +112,15 @@ beforeEach(() => {
     mockCtor.length = 0
     mockCommands.length = 0
     mockHang = false
+    mockHangUrls.clear()
+    mockSlowConnectUrls.clear()
     mockReply = undefined
     mockHmget = ['k'.repeat(32), 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vora']
     for (const k of Object.keys(mockHandlers)) delete mockHandlers[k]
     resetCounters()
     closeRedis()
+    // closeRedis 가 앞 테스트의 연결을 닫으며 남긴 기록을 비운다.
+    mockDisconnected.length = 0
 })
 afterAll(() => {
     for (const k of ENV_KEYS) delete process.env[k]
@@ -158,8 +185,8 @@ describe('metering redis wrapper', () => {
         })
     })
 
-    describe('FK-U15: connection uses METERING_REDIS_URL only', () => {
-        it('constructor receives METERING_REDIS_URL even when REDIS_URL / REDIS_HOST exist', async () => {
+    describe('FK-U15: connection uses METERING_REDIS_URL_STG / _PRD only', () => {
+        it('constructor receives the metering URL even when REDIS_URL / REDIS_HOST exist', async () => {
             setEnv({ REDIS_URL: 'redis://queue:6379', REDIS_HOST: 'queue' })
             await admit(admitArgs('m:stg'))
             expect(mockCtor).toHaveLength(1)
@@ -174,9 +201,10 @@ describe('metering redis wrapper', () => {
             })
         })
 
-        it('no METERING_REDIS_URL + REDIS_URL present: never connects', async () => {
+        it('no METERING_REDIS_URL_STG / _PRD + REDIS_URL present: never connects', async () => {
             setEnv({ REDIS_URL: 'redis://queue:6379' })
-            delete process.env.METERING_REDIS_URL
+            delete process.env.METERING_REDIS_URL_STG
+            delete process.env.METERING_REDIS_URL_PRD
             expect(await admit(admitArgs('m:stg'))).toBeNull()
             expect(mockCtor).toHaveLength(0)
         })
@@ -187,6 +215,131 @@ describe('metering redis wrapper', () => {
             await recordCall(callArgs('m:stg'))
             await lookupChild('m:stg', 'chat:s1', 'k'.repeat(32))
             expect(mockCtor).toHaveLength(1)
+        })
+    })
+
+    describe('one Redis per environment (ns → URL)', () => {
+        const setSplitEnv = () => setEnv({ METERING_REDIS_URL_STG: STG_URL, METERING_REDIS_URL_PRD: PRD_URL })
+
+        it('m:stg goes to the STG URL and m:prd to the PRD URL, each on its own connection', async () => {
+            setSplitEnv()
+            await admit(admitArgs('m:stg'))
+            await admit(admitArgs('m:prd'))
+            await recordCall(callArgs('m:stg'))
+            await lookupChild('m:prd', 'chat:s1', 'k'.repeat(32))
+            expect(mockCtor.map((c) => c.url)).toEqual([STG_URL, PRD_URL])
+        })
+
+        it('an ns without a configured URL never connects and passes through', async () => {
+            setEnv({ METERING_REDIS_URL_STG: STG_URL, METERING_REDIS_URL_PRD: '' })
+            expect(await admit(admitArgs('m:prd'))).toBeNull()
+            expect(await recordCall(callArgs('m:prd'))).toBeNull()
+            expect(await admit(admitArgs('m:dev'))).toBeNull()
+            expect(mockCtor).toHaveLength(0)
+            expect(mockCommands).toHaveLength(0)
+            expect(getCounters().ns_unmapped).toBe(3)
+            expect(getCounters().admit_fail).toBeUndefined()
+        })
+
+        it('a stalled STG Redis cools down only STG — PRD keeps metering', async () => {
+            setSplitEnv()
+            mockHangUrls.add(STG_URL)
+            expect(await admit(admitArgs('m:stg'))).toBeNull()
+            expect(await admit(admitArgs('m:stg'))).toBeNull()
+            expect(getCounters().cooldown_skip).toBe(1)
+            expect(await admit(admitArgs('m:prd'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(mockCommands.filter((c) => (c.args[0] as string).startsWith('m:prd:'))).toHaveLength(1)
+        })
+
+        it('the same URL for both environments shares one connection', async () => {
+            setEnv({ METERING_REDIS_URL_STG: URL, METERING_REDIS_URL_PRD: URL })
+            await admit(admitArgs('m:stg'))
+            await admit(admitArgs('m:prd'))
+            expect(mockCtor).toHaveLength(1)
+        })
+
+        it('a URL removed from the env has its connection closed and is not used again', async () => {
+            setSplitEnv()
+            await admit(admitArgs('m:stg'))
+            await admit(admitArgs('m:prd'))
+            process.env.METERING_REDIS_URL_STG = 'redis://dev-kv-2:6379'
+            await admit(admitArgs('m:prd'))
+            expect(mockDisconnected).toEqual([STG_URL])
+            await admit(admitArgs('m:stg'))
+            expect(mockCtor.map((c) => c.url)).toEqual([STG_URL, PRD_URL, 'redis://dev-kv-2:6379'])
+        })
+
+        it('removing a URL closes its connection even if only that environment keeps calling', async () => {
+            setSplitEnv()
+            await admit(admitArgs('m:stg'))
+            process.env.METERING_REDIS_URL_STG = ''
+            expect(await admit(admitArgs('m:stg'))).toBeNull()
+            expect(mockDisconnected).toEqual([STG_URL])
+            expect(getCounters().ns_unmapped).toBe(1)
+        })
+
+        it('turning metering off closes every metering connection', async () => {
+            setSplitEnv()
+            await admit(admitArgs('m:stg'))
+            await admit(admitArgs('m:prd'))
+            process.env.ENABLE_METERING = 'false'
+            expect(await admit(admitArgs('m:prd'))).toBeNull()
+            expect(mockDisconnected.sort()).toEqual([PRD_URL, STG_URL].sort())
+        })
+
+        it('a command that fails after its URL was removed does not leave a cooldown behind', async () => {
+            setSplitEnv()
+            mockHangUrls.add(STG_URL)
+            const pending = admit(admitArgs('m:stg'))
+            await new Promise((r) => setTimeout(r, 20))
+            process.env.METERING_REDIS_URL_STG = ''
+            await admit(admitArgs('m:prd'))
+            expect(await pending).toBeNull()
+            mockHangUrls.clear()
+            process.env.METERING_REDIS_URL_STG = STG_URL
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(getCounters().cooldown_skip).toBeUndefined()
+        })
+
+        it('a connection still getting ready when its URL is removed does not leave a cooldown behind', async () => {
+            setSplitEnv()
+            mockSlowConnectUrls.add(STG_URL)
+            const pending = admit(admitArgs('m:stg'))
+            await new Promise((r) => setTimeout(r, 20))
+            process.env.METERING_REDIS_URL_STG = ''
+            await admit(admitArgs('m:prd'))
+            expect(await pending).toBeNull()
+            mockSlowConnectUrls.clear()
+            process.env.METERING_REDIS_URL_STG = STG_URL
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(getCounters().cooldown_skip).toBeUndefined()
+        })
+
+        it('an old command failing after its URL was re-added does not cool down the new connection', async () => {
+            setSplitEnv()
+            mockHangUrls.add(STG_URL)
+            const pending = admit(admitArgs('m:stg'))
+            await new Promise((r) => setTimeout(r, 20))
+            process.env.METERING_REDIS_URL_STG = ''
+            await admit(admitArgs('m:prd'))
+            process.env.METERING_REDIS_URL_STG = STG_URL
+            mockHangUrls.clear()
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(await pending).toBeNull()
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(getCounters().cooldown_skip).toBeUndefined()
+        })
+
+        it('a removed URL forgets its cooldown — added back, it connects at once', async () => {
+            setSplitEnv()
+            mockHangUrls.add(STG_URL)
+            expect(await admit(admitArgs('m:stg'))).toBeNull()
+            mockHangUrls.clear()
+            process.env.METERING_REDIS_URL_STG = ''
+            await admit(admitArgs('m:prd'))
+            process.env.METERING_REDIS_URL_STG = STG_URL
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(getCounters().cooldown_skip).toBeUndefined()
         })
     })
 

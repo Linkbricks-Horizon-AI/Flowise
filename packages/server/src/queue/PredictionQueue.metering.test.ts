@@ -62,7 +62,8 @@ describe('FK-R08 PredictionQueue 분기', () => {
     it('metering 칸 있음 + 켜짐: 실행 안에서 문맥(nonce 포함)이 보인다', async () => {
         process.env.ENABLE_METERING = 'true'
         process.env.METERING_STAGE = 'HOLD'
-        process.env.METERING_REDIS_URL = 'redis://127.0.0.1:1'
+        process.env.METERING_REDIS_URL_STG = 'redis://127.0.0.1:1'
+        process.env.METERING_REDIS_URL_PRD = process.env.METERING_REDIS_URL_STG
         process.env.METERING_CLIENTS = JSON.stringify({ vora: { keyHashes: [`sha256:${'a'.repeat(64)}`], metered: true } })
         let seen: any
         mockExecuteFlow.mockImplementation(async () => {

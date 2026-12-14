@@ -1,5 +1,4 @@
 import '@langchain/core/context' // 전역 LangChain ALS 초기화 (Flowise 에서는 langgraph 등이 이미 해둔다)
-import { randomBytes } from 'crypto'
 import { ChatOpenAI } from '@langchain/openai'
 import Redis from 'ioredis'
 import { resetConfigState } from './config'
@@ -14,9 +13,13 @@ if (TEST_URL && !['localhost', '127.0.0.1', '::1', '[::1]'].includes(new URL(TES
     throw new Error(`METERING_TEST_REDIS_URL must be local, got ${new URL(TEST_URL).hostname}`)
 }
 const suite = TEST_URL ? describe : describe.skip
+// 운영 ns(m:stg / m:prd)를 그대로 쓰므로 이 파일 전용 DB 번호로 다른 테스트·로컬 데이터와 나눈다.
+const DB_URL = TEST_URL ? Object.assign(new URL(TEST_URL), { pathname: '/12' }).toString() : undefined
+const OWNER_KEY = 'flowise-metering-test:owner'
+const OWNER = 'recorder'
+const urlEnv = (ns: string) => (ns === 'm:stg' ? 'METERING_REDIS_URL_STG' : 'METERING_REDIS_URL_PRD')
 
 const HASH = `sha256:${'a'.repeat(64)}`
-const letters = () => Array.from(randomBytes(8), (b) => String.fromCharCode(97 + (b % 26))).join('')
 const sse = (chunks: unknown[]) =>
     new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n', {
         headers: { 'content-type': 'text/event-stream' }
@@ -34,10 +37,12 @@ const openRouterStream = (cost: number) =>
     ])
 
 suite('recorder against real Redis + real ChatOpenAI', () => {
-    const ns = `m:${letters()}`
+    const ns = 'm:stg'
     const keys = meterKeys(ns)
     const DATE = '2026-12-14'
     let redis: Redis
+    // 소유를 확인한 뒤에만 키를 지운다(beforeAll 이 멈춰도 afterAll 은 돈다).
+    let mayClean = false
     let n = 0
 
     const open = async () => {
@@ -81,22 +86,34 @@ suite('recorder against real Redis + real ChatOpenAI', () => {
             configuration: { baseURL: 'http://fake', fetch: (async () => openRouterStream(cost)) as never }
         })
 
-    beforeAll(() => {
+    beforeAll(async () => {
         Object.assign(process.env, {
             ENABLE_METERING: 'true',
             METERING_STAGE: 'HOLD',
-            METERING_REDIS_URL: TEST_URL,
+            [urlEnv(ns)]: DB_URL,
             METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
         })
         resetConfigState()
-        redis = new Redis(TEST_URL as string)
+        redis = new Redis(DB_URL as string)
+        // 이 DB 를 이 테스트가 쓰는 것으로 표시해 둔다. 표시 없이 키가 있으면 다른 데이터로 보고 지우지 않고 멈춘다.
+        const owned = (await redis.get(OWNER_KEY)) === OWNER
+        if (!owned && (await redis.dbsize()) > 0) throw new Error(`metering test DB ${DB_URL} is not empty and not owned by this suite`)
+        await redis.set(OWNER_KEY, OWNER)
+        mayClean = true
+        // 앞선 실행이 남긴 키를 지운다(고정 ns 라서).
+        for (const prefix of [ns]) {
+            const found = await redis.keys(`${prefix}:*`)
+            if (found.length) await redis.del(...found)
+        }
     })
     afterAll(async () => {
-        const found = await redis.keys(`${ns}:*`)
-        if (found.length) await redis.del(...found)
+        if (mayClean) {
+            const found = await redis.keys(`${ns}:*`)
+            if (found.length) await redis.del(...found)
+        }
         closeRedis()
         redis.disconnect()
-        for (const k of ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL', 'METERING_CLIENTS']) delete process.env[k]
+        for (const k of ['ENABLE_METERING', 'METERING_STAGE', urlEnv(ns), 'METERING_CLIENTS']) delete process.env[k]
     })
 
     it('FK-I09: a streamed OpenRouter-shaped answer lands in the hold at 1x cost', async () => {

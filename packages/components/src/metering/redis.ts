@@ -1,11 +1,12 @@
 import { timingSafeEqual } from 'crypto'
 import Redis from 'ioredis'
-import { getConfig } from './config'
+import { getConfig, type MeteringConfig } from './config'
 import type { MeteringJobContext } from './context'
 import { isValidNs, meterKeys } from './keys'
 import { ADMIT_CODES, ADMIT_LUA, CALL_CODES, CALL_LUA, admitInvocation, callInvocation, type AdmitArgs, type CallArgs } from './lua'
 
 // 차감 전용 Redis 연결. Flowise 큐·캐시용 Redis(REDIS_URL)와 분리되며, 모든 실패는 null 로 돌려 호출자가 통과시킨다(fail-open).
+// 연결·쿨다운·동시 명령 상한은 주소마다 따로다 — 한 환경의 Redis 장애가 다른 환경의 미터링을 멈추지 않는다.
 // 연결 준비 대기와 명령 실행이 하나의 마감(250ms)을 나눠 쓴다 — 첫 SSE 바이트 앞에 붙는 최대 지연.
 const DEADLINE_MS = 250
 // 마감을 넘기면 그 클라이언트를 버리고 이 시간 동안은 Redis 에 닿지 않고 즉시 통과시킨다.
@@ -26,8 +27,11 @@ interface Holder {
     connecting?: Promise<void>
     inflight: number
 }
-let holder: Holder | undefined
-let cooldownUntil = 0
+const holders = new Map<string, Holder>()
+// 버린 클라이언트의 쿨다운도 남아야 하므로 holder 와 따로 둔다.
+const cooldownUntil = new Map<string, number>()
+// 마지막으로 맞춰 본 설정. 설정이 바뀌면(주소 제거·꺼짐) 그 주소의 연결과 쿨다운을 정리한다.
+let reconciledWith: MeteringConfig | undefined
 
 const counters: Record<string, number> = {}
 export function incrCounter(name: string): void {
@@ -59,17 +63,33 @@ function createClient(url: string): MeteringRedis {
     return client
 }
 
+/** 설정이 바뀌었을 때만 돈다(getConfig 는 설정이 같으면 같은 객체를 돌려준다). 연결을 새로 만들지는 않는다. */
+function reconcile(config: MeteringConfig): void {
+    if (config === reconciledWith) return
+    reconciledWith = config
+    const activeUrls = new Set(config.enabled ? Object.values(config.redisUrls) : [])
+    for (const [u, h] of holders) {
+        if (activeUrls.has(u)) continue
+        h.client.disconnect()
+        holders.delete(u)
+    }
+    for (const u of cooldownUntil.keys()) if (!activeUrls.has(u)) cooldownUntil.delete(u)
+}
+
 function getHolder(url: string): Holder {
-    if (holder?.url === url) return holder
-    holder?.client.disconnect()
-    holder = { url, client: createClient(url), inflight: 0 }
-    return holder
+    let h = holders.get(url)
+    if (!h) {
+        h = { url, client: createClient(url), inflight: 0 }
+        holders.set(url, h)
+    }
+    return h
 }
 
 export function closeRedis(): void {
-    holder?.client.disconnect()
-    holder = undefined
-    cooldownUntil = 0
+    for (const h of holders.values()) h.client.disconnect()
+    holders.clear()
+    cooldownUntil.clear()
+    reconciledWith = undefined
 }
 
 /**
@@ -78,8 +98,17 @@ export function closeRedis(): void {
  */
 function retire(h: Holder): void {
     h.client.disconnect()
-    if (holder === h) holder = undefined
-    cooldownUntil = Date.now() + COOLDOWN_MS
+    if (!isCurrent(h)) return
+    holders.delete(h.url)
+    cooldownUntil.set(h.url, Date.now() + COOLDOWN_MS)
+}
+
+/**
+ * 이 연결이 아직 그 주소의 현재 연결인가. 설정 변경으로 정리됐거나 새 연결로 바뀐 뒤 늦게 실패한 옛 연결은
+ * 쿨다운을 남기지 않는다(정리된 칸을 되살리거나 새 연결을 멈추지 않게).
+ */
+function isCurrent(h: Holder): boolean {
+    return holders.get(h.url) === h
 }
 
 class TimeoutError extends Error {}
@@ -106,16 +135,23 @@ async function run<T>(failCounter: string, ns: unknown, exec: (client: MeteringR
         // 유효한 ns 와 켜진 설정이 있을 때만 Redis 에 닿는다.
         if (!isValidNs(ns)) return null
         const config = getConfig()
+        reconcile(config)
         if (!config.enabled) return null
-        if (Date.now() < cooldownUntil) {
+        const url = Object.prototype.hasOwnProperty.call(config.redisUrls, ns) ? config.redisUrls[ns] : undefined
+        if (!url) {
+            // 이 환경의 Redis 가 설정되지 않았다 — 기록하지 않고 통과한다.
+            incrCounter('ns_unmapped')
+            return null
+        }
+        if (Date.now() < (cooldownUntil.get(url) ?? 0)) {
             incrCounter('cooldown_skip')
             return null
         }
         const deadline = Date.now() + DEADLINE_MS
-        const h = getHolder(config.redisUrl)
+        const h = getHolder(url)
         if (!(await ensureReady(h, deadline))) {
             // 준비가 마감 안에 안 되면 매 요청이 기다리지 않도록 쿨다운한다(ioredis 는 뒤에서 계속 재연결한다).
-            cooldownUntil = Date.now() + COOLDOWN_MS
+            if (isCurrent(h)) cooldownUntil.set(url, Date.now() + COOLDOWN_MS)
             incrCounter(failCounter)
             return null
         }

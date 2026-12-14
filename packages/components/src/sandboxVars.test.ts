@@ -1,6 +1,15 @@
 import { prepareSandboxVars } from './utils'
 
-const KEYS = ['METERING_REDIS_URL', 'METERING_CLIENTS', 'METERING_STAGE', 'metering_lower', 'MY_VAR', 'NOT_METERING_X', 'METERINGX']
+const KEYS = [
+    'METERING_REDIS_URL_STG',
+    'METERING_REDIS_URL_PRD',
+    'METERING_CLIENTS',
+    'METERING_STAGE',
+    'metering_lower',
+    'MY_VAR',
+    'NOT_METERING_X',
+    'METERINGX'
+]
 
 describe('FK-U14: METERING_ env is hidden from flow authors (runtime variables)', () => {
     beforeEach(() => {
@@ -12,13 +21,27 @@ describe('FK-U14: METERING_ env is hidden from flow authors (runtime variables)'
 
     it('runtime variables named METERING_* resolve to the empty string (case-insensitive)', () => {
         const vars = prepareSandboxVars(
-            ['METERING_REDIS_URL', 'METERING_CLIENTS', 'METERING_STAGE', 'metering_lower', 'METERING_UNSET'].map((name) => ({
+            [
+                'METERING_REDIS_URL_STG',
+                'METERING_REDIS_URL_PRD',
+                'METERING_CLIENTS',
+                'METERING_STAGE',
+                'metering_lower',
+                'METERING_UNSET'
+            ].map((name) => ({
                 name,
                 type: 'runtime',
                 value: 'ignored'
             })) as any
         ) as Record<string, string>
-        expect(vars).toEqual({ METERING_REDIS_URL: '', METERING_CLIENTS: '', METERING_STAGE: '', metering_lower: '', METERING_UNSET: '' })
+        expect(vars).toEqual({
+            METERING_REDIS_URL_STG: '',
+            METERING_REDIS_URL_PRD: '',
+            METERING_CLIENTS: '',
+            METERING_STAGE: '',
+            metering_lower: '',
+            METERING_UNSET: ''
+        })
     })
 
     it('other runtime names are unchanged, including look-alikes without the METERING_ prefix', () => {

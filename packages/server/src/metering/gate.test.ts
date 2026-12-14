@@ -223,7 +223,8 @@ describe('FK-U08 KV 끊김·느림 (실제 admit)', () => {
     const useRealAdmit = (url: string) => {
         process.env.ENABLE_METERING = 'true'
         process.env.METERING_STAGE = 'HOLD'
-        process.env.METERING_REDIS_URL = url
+        process.env.METERING_REDIS_URL_STG = url
+        process.env.METERING_REDIS_URL_PRD = process.env.METERING_REDIS_URL_STG
         process.env.METERING_CLIENTS = JSON.stringify({ vora: { keyHashes: [KEY_HASH], metered: true } })
         mockMetering.getConfig.mockImplementation(real.getConfig)
         mockMetering.admit.mockImplementation(real.admit)
