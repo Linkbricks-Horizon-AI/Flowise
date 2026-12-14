@@ -917,7 +917,8 @@ export const getGlobalVariable = async (
 
             // read from .env file
             if (item.type === 'runtime') {
-                value = process.env[item.name] ?? ''
+                // METERING_* (차감 KV 접속 정보 등)는 흐름 작성자에게 보이지 않게 한다
+                value = item.name.toUpperCase().startsWith('METERING_') ? '' : process.env[item.name] ?? ''
             }
 
             Object.defineProperty(vars, item.name, {
