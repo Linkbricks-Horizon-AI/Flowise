@@ -294,7 +294,8 @@ class ExecuteFlow_Agentflow implements INode {
 
             return returnOutput
         } catch (error) {
-            console.error('ExecuteFlow Error:', error)
+            // 요청 config(x-meter-cap·x-meter-sig 등)가 실린 Axios 에러 객체를 통째로 찍지 않는다.
+            console.error('ExecuteFlow Error:', error?.name, error?.code ?? '', error?.response?.status ?? '', error?.message)
 
             // Format error response
             const errorResponse: any = {

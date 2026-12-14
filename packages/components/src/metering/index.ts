@@ -14,6 +14,7 @@ export { chooseCostUsd, costFromEnd, costFromMessageMetadata, modelOf, tokensOf,
 export {
     CHILD_HEADER_NAMES,
     METER_HEADER_NAME,
+    childSig,
     parseChildHeaders,
     parseMeterHeader,
     type ParsedChildHeaders,

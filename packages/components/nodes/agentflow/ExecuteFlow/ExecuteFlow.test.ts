@@ -38,13 +38,15 @@ const ctx: MeteringRuntimeContext = {
     cap: 'c'.repeat(32),
     child: false,
     ns: 'm:stg',
-    selfOrigin: 'https://flowise.example'
+    selfOrigin: 'https://flowise.example',
+    sig: 'e'.repeat(64)
 }
 const METER = {
     'x-meter-step': 'chat:s1',
     'x-meter-cap': 'c'.repeat(32),
     'x-meter-attempt': 'att-1.abcdef012345',
-    'x-meter-ns': 'm:stg'
+    'x-meter-ns': 'm:stg',
+    'x-meter-sig': 'e'.repeat(64)
 }
 const run = () =>
     new Node().run(
@@ -75,7 +77,7 @@ describe('FK-U12: agentflow ExecuteFlow child headers', () => {
         expect(Object.keys(sentHeaders())).toEqual(['Content-Type', 'flowise-tool', 'Authorization'])
     })
 
-    it('with context the 4 x-meter-* headers come last, in order', async () => {
+    it('with context the 5 x-meter-* headers come last, in order', async () => {
         await runWithContext(ctx, () => run())
         expect(Object.keys(sentHeaders())).toEqual(['Content-Type', 'flowise-tool', 'Authorization', ...Object.keys(METER)])
         expect(sentHeaders()).toMatchObject(METER)
@@ -106,5 +108,27 @@ describe('FK-U12: agentflow ExecuteFlow child headers', () => {
     it('target on another origin: no x-meter-* header is sent (the cap stays on this server)', async () => {
         await runWithContext({ ...ctx, selfOrigin: 'https://other.example' }, () => run())
         expect(Object.keys(sentHeaders()).filter((k) => /^x-meter-/i.test(k))).toEqual([])
+    })
+})
+
+describe('자식 요청이 실패해도 서명·cap 을 로그에 남기지 않는다', () => {
+    it('Axios 에러(요청 config 포함)를 통째로 찍지 않는다', async () => {
+        const err = Object.assign(new Error('Request failed with status code 500'), {
+            name: 'AxiosError',
+            code: 'ERR_BAD_RESPONSE',
+            config: { headers: { ...METER } },
+            response: { status: 500, statusText: 'x', data: {}, headers: {} }
+        })
+        mockRequest.mockRejectedValueOnce(err)
+        const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+        try {
+            await expect(runWithContext(ctx, () => run())).rejects.toThrow()
+            const logged = JSON.stringify(spy.mock.calls, (_k, v) => (v instanceof Error ? { ...v, message: v.message } : v))
+            expect(logged).toContain('ERR_BAD_RESPONSE')
+            expect(logged).not.toContain('c'.repeat(32))
+            expect(logged).not.toContain('e'.repeat(64))
+        } finally {
+            spy.mockRestore()
+        }
     })
 })

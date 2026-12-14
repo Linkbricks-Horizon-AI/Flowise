@@ -25,13 +25,15 @@ const ctx: MeteringRuntimeContext = {
     cap: 'c'.repeat(32),
     child: false,
     ns: 'm:stg',
-    selfOrigin: 'https://flowise.example'
+    selfOrigin: 'https://flowise.example',
+    sig: 'e'.repeat(64)
 }
 const METER = {
     'x-meter-step': 'chat:s1',
     'x-meter-cap': 'c'.repeat(32),
     'x-meter-attempt': 'att-1.abcdef012345',
-    'x-meter-ns': 'm:stg'
+    'x-meter-ns': 'm:stg',
+    'x-meter-sig': 'e'.repeat(64)
 }
 const make = () =>
     new VoraNode().init(
@@ -54,7 +56,7 @@ describe('FK-U12: VoraChatflowTool child headers', () => {
         expect(Object.keys(headers)).toEqual(['Content-Type', 'flowise-tool', 'Authorization'])
     })
 
-    it('with context the 4 x-meter-* headers come last, in order', async () => {
+    it('with context the 5 x-meter-* headers come last, in order', async () => {
         const tool = await make()
         const headers = await runWithContext(ctx, () => call(tool))
         expect(Object.keys(headers)).toEqual(['Content-Type', 'flowise-tool', 'Authorization', ...Object.keys(METER)])

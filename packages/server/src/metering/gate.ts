@@ -1,4 +1,4 @@
-import { createHash } from 'crypto'
+import { createHash, timingSafeEqual } from 'crypto'
 import type { NextFunction, Request, RequestHandler, Response } from 'express'
 import { metering } from 'flowise-components'
 import { setRequestContext } from './requestContext'
@@ -78,17 +78,28 @@ async function decideTop(req: Request, raw: string): Promise<Decision> {
     }
 }
 
+/** 부모가 이 환경 key 해시로 만든 서명인가. Redis 에 가기 전에 본다 — 틀리면 미터링 Redis 0회. */
+const isSignedChild = (config: metering.MeteringConfig, child: metering.ParsedChildHeaders): boolean => {
+    const keyHash = Object.prototype.hasOwnProperty.call(config.keyHashes, child.ns) ? config.keyHashes[child.ns] : undefined
+    if (!keyHash) return false
+    const expected = Buffer.from(metering.childSig(keyHash, child.ns, child.step, child.cap))
+    const actual = Buffer.from(child.sig)
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+
 async function decideChild(req: Request): Promise<Decision> {
     const child = metering.parseChildHeaders(req.headers)
     if (!child) {
-        metering.incrCounter('child_cap_mismatch')
+        metering.incrCounter('child_header_invalid')
         return PASS
     }
+    if (!isSignedChild(metering.getConfig(), child)) {
+        metering.incrCounter('child_sig_invalid')
+        return PASS
+    }
+    // hold 가 없거나 cap 이 다르면 lookupChild 가 child_cap_mismatch, Redis 실패는 lookup_fail 로 센다.
     const parent = await metering.lookupChild(child.ns, child.step, child.cap)
-    if (!parent) {
-        metering.incrCounter('child_cap_mismatch')
-        return PASS
-    }
+    if (!parent) return PASS
     return { kind: 'context', ctx: { ...parent, attempt: child.attempt, nonce: child.nonce, child: true } }
 }
 

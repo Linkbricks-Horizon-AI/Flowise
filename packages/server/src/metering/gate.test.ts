@@ -318,11 +318,13 @@ describe('FK-U08 KV 끊김·느림 (실제 admit)', () => {
 })
 
 describe('FK-U11 자식 요청', () => {
+    const SIG = mockMetering.childSig(KEY_HASH.slice('sha256:'.length), NS, 'chat:abc', CAP)
     const child = (over: Record<string, string | undefined> = {}) => ({
         'x-meter-step': 'chat:abc',
         'x-meter-cap': CAP,
         'x-meter-attempt': 'att-1.0123456789ab',
         'x-meter-ns': NS,
+        'x-meter-sig': SIG,
         ...over
     })
     const send = (app: express.Express, headers: Record<string, string | undefined>) => {
@@ -343,7 +345,7 @@ describe('FK-U11 자식 요청', () => {
         ns: NS
     }
 
-    it('cap 일치 → 부모 문맥 + attempt·nonce 상속, key 불필요', async () => {
+    it('서명·cap 일치 → 부모 문맥 + attempt·nonce 상속 (Bearer 불필요, 서명이 key 재료다)', async () => {
         mockMetering.lookupChild.mockResolvedValue(parent)
         const { app, seen } = build()
         expect((await send(app, child())).status).toBe(200)
@@ -352,12 +354,29 @@ describe('FK-U11 자식 요청', () => {
         expect(seen.ctx).toEqual({ ...parent, attempt: 'att-1', nonce: '0123456789ab', child: true })
     })
 
-    it('cap 불일치(null) → 문맥 없음 + child_cap_mismatch', async () => {
+    it('서명은 맞지만 부모가 없음(null) → 문맥 없음, gate 는 따로 세지 않는다(lookupChild 가 사유별로 센다)', async () => {
         mockMetering.lookupChild.mockResolvedValue(null)
         const { app, seen } = build()
         expect((await send(app, child())).status).toBe(200)
         expect(seen.ctx).toBeUndefined()
-        expect(mockMetering.incrCounter).toHaveBeenCalledWith('child_cap_mismatch')
+        expect(mockMetering.incrCounter).not.toHaveBeenCalled()
+    })
+
+    // W2: VORA key 재료(서명) 없이 미터링 Redis 에 닿지 못한다.
+    it.each([
+        ['서명 없음', { 'x-meter-sig': undefined }, 'child_header_invalid'],
+        ['서명 형식 틀림', { 'x-meter-sig': 'zz' }, 'child_header_invalid'],
+        ['서명 위조(형식만 맞음)', { 'x-meter-sig': 'f'.repeat(64) }, 'child_sig_invalid'],
+        ['다른 ns 로 옮긴 서명(m:prd)', { 'x-meter-ns': 'm:prd' }, 'child_sig_invalid'],
+        ['다른 step 으로 옮긴 서명', { 'x-meter-step': 'chat:other' }, 'child_sig_invalid'],
+        ['다른 cap 으로 옮긴 서명', { 'x-meter-cap': 'b'.repeat(32) }, 'child_sig_invalid'],
+        ['해시가 없는 ns', { 'x-meter-ns': 'm:dev' }, 'child_sig_invalid']
+    ])('%s → Redis 0회, 문맥 없음, 통과 (%s)', async (_n, over, counter) => {
+        const { app, seen } = build()
+        expect((await send(app, child(over as any))).status).toBe(200)
+        expect(seen.ctx).toBeUndefined()
+        expect(mockMetering.lookupChild).not.toHaveBeenCalled()
+        expect(mockMetering.incrCounter).toHaveBeenCalledWith(counter)
     })
 
     it.each([

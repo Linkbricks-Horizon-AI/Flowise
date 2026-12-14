@@ -238,13 +238,22 @@ export function recordCall(c: CallArgs): Promise<CallResult | null> {
 
 const sameCap = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
-/** 자식 요청의 cap 이 hold 의 cap 과 같을 때만 부모 문맥을 돌려준다(판정은 하지 않는다). */
-export function lookupChild(ns: string, step: string, cap: string): Promise<Omit<MeteringJobContext, 'attempt' | 'nonce'> | null> {
-    if (!CAP_PATTERN.test(cap)) return Promise.resolve(null)
-    return run('lookup_fail', ns, async (client) => {
+const NO_PARENT = 'NO_PARENT' as const
+type ParentContext = Omit<MeteringJobContext, 'attempt' | 'nonce'>
+
+/**
+ * 자식 요청의 cap 이 hold 의 cap 과 같을 때만 부모 문맥을 돌려준다(판정은 하지 않는다).
+ * hold 가 없거나 맞지 않으면 `child_cap_mismatch`, Redis 실패는 `lookup_fail` 로 따로 센다.
+ */
+export async function lookupChild(ns: string, step: string, cap: string): Promise<ParentContext | null> {
+    if (!CAP_PATTERN.test(cap)) return null
+    const result = await run<ParentContext | typeof NO_PARENT>('lookup_fail', ns, async (client) => {
         const [holdCap, user, date, feature, mode, cl] = await client.hmget(meterKeys(ns).hold(step), 'cap', 'u', 'd', 'f', 'mode', 'cl')
-        if (!holdCap || !sameCap(holdCap, cap) || !user || !date || !feature || cl !== 'vora') return null
-        if (mode !== 'CHG' && mode !== 'SYS') return null
+        if (!holdCap || !sameCap(holdCap, cap) || !user || !date || !feature || cl !== 'vora') return NO_PARENT
+        if (mode !== 'CHG' && mode !== 'SYS') return NO_PARENT
         return { v: 1 as const, client: 'vora' as const, step, user, date, feature, mode, cap, child: true, ns }
     })
+    if (result !== NO_PARENT) return result
+    incrCounter('child_cap_mismatch')
+    return null
 }

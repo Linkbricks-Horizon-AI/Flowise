@@ -481,8 +481,10 @@ describe('lookupChild validation of the stored hold', () => {
         ['feature missing', [CAP, 'u-1', '2026-12-14', null, 'CHG', 'vora']],
         ['cap missing', [null, 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vora']],
         ['cap different', ['b'.repeat(32), 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vora']]
-    ])('null when %s', async (_name, hold) => {
+    ])('null when %s — counted as child_cap_mismatch, not lookup_fail', async (_name, hold) => {
         expect(await lookup(hold as unknown[])).toBeNull()
+        expect(getCounters()).toMatchObject({ child_cap_mismatch: 1 })
+        expect(getCounters().lookup_fail).toBeUndefined()
     })
 })
 

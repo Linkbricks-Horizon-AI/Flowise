@@ -17,8 +17,11 @@ export interface MeteringJobContext {
     ns: string
 }
 
-/** `selfOrigin`: 이 실행을 받은 Flowise 서버의 origin. 자식 헤더(cap 포함)는 이 origin 으로 가는 요청에만 붙인다. job 데이터에는 싣지 않는다. */
-export type MeteringRuntimeContext = MeteringJobContext & { nonce: string; selfOrigin?: string }
+/**
+ * `selfOrigin`: 이 실행을 받은 Flowise 서버의 origin. 자식 헤더(cap 포함)는 이 origin 으로 가는 요청에만 붙인다.
+ * `sig`: 자식 요청 서명(`childSig`). 이 프로세스의 env 로 만들고, 없으면 자식 헤더를 붙이지 않는다. 둘 다 job 데이터에는 싣지 않는다.
+ */
+export type MeteringRuntimeContext = MeteringJobContext & { nonce: string; selfOrigin?: string; sig?: string }
 
 /** URL 의 origin. 틀린 URL 이면 undefined. */
 export function originOf(url: string | undefined): string | undefined {
@@ -45,23 +48,24 @@ export function getContext(): MeteringRuntimeContext | undefined {
     return holder[ALS_KEY]?.getStore()
 }
 
-/** 자식 흐름 요청 헤더. 문맥이 없으면 `{}` — 기존 요청과 같은 바이트. */
+/** 자식 흐름 요청 헤더. 문맥이나 서명이 없으면 `{}` — 서명 없는 자식 헤더는 gate 가 어차피 버린다. */
 export function childHeaders(): Record<string, string> {
     const ctx = getContext()
-    if (!ctx) return {}
+    if (!ctx?.sig) return {}
     return {
         'x-meter-step': ctx.step,
         'x-meter-cap': ctx.cap,
         'x-meter-attempt': `${ctx.attempt}.${ctx.nonce}`,
         // 자식 입구가 hold 키를 만들 접두어. 요청 시점의 헤더 k 와 같은 값이다.
-        'x-meter-ns': ctx.ns
+        'x-meter-ns': ctx.ns,
+        'x-meter-sig': ctx.sig
     }
 }
 
 const METER_HEADER_PREFIX = /^x-meter-/i
 
 /**
- * 자식 요청 헤더에 x-meter-* 4개를 맨 끝에 붙인다. 단 `targetUrl` 이 이 실행을 받은 서버와 같은 origin 일 때만이다. 사용자가 넣은 `x-meter-*` 는 대소문자 변형까지 모두 지운다 —
+ * 자식 요청 헤더에 x-meter-* 5개를 맨 끝에 붙인다. 단 `targetUrl` 이 이 실행을 받은 서버와 같은 origin 일 때만이다. 사용자가 넣은 `x-meter-*` 는 대소문자 변형까지 모두 지운다 —
  * `X-Meter-Cap` 와 `x-meter-cap` 가 따로 남으면 전송 시 "evil, real" 로 합쳐질 수 있다.
  * 문맥이 없으면 입력 객체를 그대로(같은 참조) 돌려준다 — 기존 요청과 같은 바이트.
  */

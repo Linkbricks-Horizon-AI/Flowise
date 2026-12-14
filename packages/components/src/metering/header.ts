@@ -1,3 +1,4 @@
+import { createHmac } from 'crypto'
 import { isValidNs } from './keys'
 
 export const METER_HEADER_NAME = 'x-vora-meter'
@@ -51,7 +52,15 @@ export function parseMeterHeader(raw: unknown): ParsedMeterHeader | null {
     return { v: 1, u, s, a, d, f, p, fx, m, r, ns }
 }
 
-export const CHILD_HEADER_NAMES = ['x-meter-step', 'x-meter-cap', 'x-meter-attempt', 'x-meter-ns'] as const
+export const CHILD_HEADER_NAMES = ['x-meter-step', 'x-meter-cap', 'x-meter-attempt', 'x-meter-ns', 'x-meter-sig'] as const
+
+/**
+ * 자식 요청 서명. 그 환경 VORA key 의 sha256 으로 (ns, step, cap) 을 HMAC 한다 — gate 가 Redis 에 가기 전에 확인해,
+ * VORA key 재료가 없는 요청은 최상위와 마찬가지로 미터링 Redis 에 닿지 못한다. ns 가 들어가므로 해시가 같아도 환경끼리 섞이지 않는다.
+ */
+export function childSig(keyHash: string, ns: string, step: string, cap: string): string {
+    return createHmac('sha256', keyHash).update(`child/v1\n${ns}\n${step}\n${cap}`).digest('hex')
+}
 
 export interface ParsedChildHeaders {
     step: string
@@ -59,13 +68,14 @@ export interface ParsedChildHeaders {
     attempt: string
     nonce: string
     ns: string
+    sig: string
 }
 
 type HeaderBag = Record<string, string | string[] | undefined>
 
 /**
- * 자식 흐름 요청의 `x-meter-*` 4개. 하나라도 없거나 형식이 틀리면 null(문맥 없이 통과, Redis 0회).
- * 판정은 하지 않는다 — cap 이 hold 와 맞는지는 lookupChild 가 본다.
+ * 자식 흐름 요청의 `x-meter-*` 5개. 하나라도 없거나 형식이 틀리면 null(문맥 없이 통과, Redis 0회).
+ * 판정은 하지 않는다 — 서명은 gate 가, cap 이 hold 와 맞는지는 lookupChild 가 본다.
  */
 export function parseChildHeaders(headers: HeaderBag): ParsedChildHeaders | null {
     const one = (name: string) => (typeof headers[name] === 'string' ? (headers[name] as string) : null)
@@ -74,6 +84,7 @@ export function parseChildHeaders(headers: HeaderBag): ParsedChildHeaders | null
     const attempt = /^([0-9A-Za-z-]{1,64})\.([0-9a-z]{1,32})$/.exec(one('x-meter-attempt') ?? '')
     const k = one('x-meter-ns')
     const ns = isValidNs(k) ? k : null
-    if (!step || !cap || !attempt || !ns) return null
-    return { step, cap, attempt: attempt[1], nonce: attempt[2], ns }
+    const sig = str(one('x-meter-sig'), /^[0-9a-f]{64}$/)
+    if (!step || !cap || !attempt || !ns || !sig) return null
+    return { step, cap, attempt: attempt[1], nonce: attempt[2], ns, sig }
 }

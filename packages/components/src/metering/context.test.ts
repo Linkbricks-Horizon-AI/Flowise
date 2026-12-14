@@ -22,7 +22,8 @@ const ctx: MeteringRuntimeContext = {
     cap: 'c'.repeat(32),
     child: false,
     ns: 'm:stg',
-    selfOrigin: 'https://flowise.example'
+    selfOrigin: 'https://flowise.example',
+    sig: 'e'.repeat(64)
 }
 
 describe('metering context', () => {
@@ -41,14 +42,22 @@ describe('metering context', () => {
         expect(getContext()).toBeUndefined()
     })
 
-    it('childHeaders: step, cap, attempt={attempt}.{nonce}, ns in that order', () => {
+    it('context without sig: childHeaders is {} and withChildHeaders adds no x-meter-* (gate would drop them anyway)', () => {
+        const { sig: _, ...unsigned } = ctx
+        expect(runWithContext(unsigned, () => childHeaders())).toEqual({})
+        const out = runWithContext(unsigned, () => withChildHeaders({ 'x-meter-cap': 'evil', a: '1' }, 'https://flowise.example/x'))
+        expect(out).toEqual({ a: '1' })
+    })
+
+    it('childHeaders: step, cap, attempt={attempt}.{nonce}, ns, sig in that order', () => {
         runWithContext(ctx, () => {
             const h = childHeaders()
             expect(Object.entries(h)).toEqual([
                 ['x-meter-step', 'chat:s1'],
                 ['x-meter-cap', 'c'.repeat(32)],
                 ['x-meter-attempt', 'att-1.abcdef012345'],
-                ['x-meter-ns', 'm:stg']
+                ['x-meter-ns', 'm:stg'],
+                ['x-meter-sig', 'e'.repeat(64)]
             ])
         })
     })
@@ -68,7 +77,7 @@ describe('metering context', () => {
             expect(Object.keys(user)).toEqual(['Content-Type', 'X-Meter-Cap', 'Authorization', 'x-meter-step'])
         })
 
-        it('with context: drops every case variant of x-meter-*, keeps the rest in order, appends the 4 real headers last', () => {
+        it('with context: drops every case variant of x-meter-*, keeps the rest in order, appends the 5 real headers last', () => {
             const out = runWithContext(ctx, () => withChildHeaders(user, SELF))
             expect(Object.keys(out)).toEqual([
                 'Content-Type',
@@ -76,7 +85,8 @@ describe('metering context', () => {
                 'x-meter-step',
                 'x-meter-cap',
                 'x-meter-attempt',
-                'x-meter-ns'
+                'x-meter-ns',
+                'x-meter-sig'
             ])
             expect(out['x-meter-cap']).toBe('c'.repeat(32))
             expect(out['x-meter-step']).toBe('chat:s1')

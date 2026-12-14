@@ -1,4 +1,4 @@
-import { METER_HEADER_MAX_BYTES, parseChildHeaders, parseMeterHeader } from './header'
+import { METER_HEADER_MAX_BYTES, childSig, parseChildHeaders, parseMeterHeader } from './header'
 import { childHeaders, runWithContext } from './context'
 
 const base = {
@@ -116,7 +116,8 @@ describe('child header set parser (x-meter-step / cap / attempt / ns)', () => {
         'x-meter-step': 'chat:abc_1.2-3',
         'x-meter-cap': 'c'.repeat(32),
         'x-meter-attempt': 'att-1.abcdef012345',
-        'x-meter-ns': 'm:stg'
+        'x-meter-ns': 'm:stg',
+        'x-meter-sig': 'd'.repeat(64)
     }
 
     it('accepts a full valid set and splits attempt into attempt + nonce', () => {
@@ -125,7 +126,8 @@ describe('child header set parser (x-meter-step / cap / attempt / ns)', () => {
             cap: 'c'.repeat(32),
             attempt: 'att-1',
             nonce: 'abcdef012345',
-            ns: 'm:stg'
+            ns: 'm:stg',
+            sig: 'd'.repeat(64)
         })
     })
 
@@ -142,7 +144,8 @@ describe('child header set parser (x-meter-step / cap / attempt / ns)', () => {
             mode: 'CHG' as const,
             cap: 'a'.repeat(32),
             child: false,
-            ns: 'm:prd'
+            ns: 'm:prd',
+            sig: 'f'.repeat(64)
         }
         const emitted = runWithContext(ctx, () => childHeaders())
         expect(parseChildHeaders(emitted)).toEqual({
@@ -150,7 +153,8 @@ describe('child header set parser (x-meter-step / cap / attempt / ns)', () => {
             cap: 'a'.repeat(32),
             attempt: 'att-1',
             nonce: 'abcdef012345',
-            ns: 'm:prd'
+            ns: 'm:prd',
+            sig: 'f'.repeat(64)
         })
     })
 
@@ -183,8 +187,26 @@ describe('child header set parser (x-meter-step / cap / attempt / ns)', () => {
             { 'x-meter-attempt': 'a.b.c' },
             { 'x-meter-attempt': 'a_b.nonce' },
             { 'x-meter-step': ['chat:s1', 'chat:s2'] },
-            { 'x-meter-ns': ['m:stg', 'm:prd'] }
+            { 'x-meter-ns': ['m:stg', 'm:prd'] },
+            { 'x-meter-sig': 'D'.repeat(64) },
+            { 'x-meter-sig': 'd'.repeat(63) },
+            { 'x-meter-sig': ['d'.repeat(64), 'd'.repeat(64)] }
         ]
         for (const override of bad) expect(parseChildHeaders({ ...good, ...override } as Record<string, string>)).toBeNull()
+    })
+})
+
+describe('childSig (자식 요청 서명)', () => {
+    const KH = 'a'.repeat(64)
+    it('64 hex, deterministic for the same (ns, step, cap)', () => {
+        expect(childSig(KH, 'm:stg', 'chat:s1', 'c'.repeat(32))).toMatch(/^[0-9a-f]{64}$/)
+        expect(childSig(KH, 'm:stg', 'chat:s1', 'c'.repeat(32))).toBe(childSig(KH, 'm:stg', 'chat:s1', 'c'.repeat(32)))
+    })
+    it('changes with ns, step, cap and the key hash — the same hash still separates environments', () => {
+        const sig = childSig(KH, 'm:stg', 'chat:s1', 'c'.repeat(32))
+        expect(childSig(KH, 'm:prd', 'chat:s1', 'c'.repeat(32))).not.toBe(sig)
+        expect(childSig(KH, 'm:stg', 'chat:s2', 'c'.repeat(32))).not.toBe(sig)
+        expect(childSig(KH, 'm:stg', 'chat:s1', 'd'.repeat(32))).not.toBe(sig)
+        expect(childSig('b'.repeat(64), 'm:stg', 'chat:s1', 'c'.repeat(32))).not.toBe(sig)
     })
 })

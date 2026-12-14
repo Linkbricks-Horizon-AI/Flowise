@@ -126,3 +126,19 @@ describe('문맥 있음', () => {
         expect(ctx).toBeUndefined()
     })
 })
+
+describe('W2 자식 요청 서명은 실행 문맥에만 둔다', () => {
+    it('이 환경 key 해시로 (ns, step, cap) 서명을 만든다', async () => {
+        let inside: any
+        await withMetering({ metering: base } as any, async () => {
+            inside = mockMetering.getContext()
+        })
+        expect(inside.sig).toBe(mockMetering.childSig('a'.repeat(64), NS, 'chat:abc', 'a'.repeat(32)))
+    })
+
+    it('job 데이터(metering 칸)에는 서명을 싣지 않는다', async () => {
+        const data = { metering: { ...base } }
+        await withMetering(data as any, async () => undefined)
+        expect(data.metering).not.toHaveProperty('sig')
+    })
+})
