@@ -11,6 +11,7 @@ jest.mock('../utils/logger', () => ({
 }))
 
 import { registerMeteringGate } from './register'
+import logger from '../utils/logger'
 import { meteringJobField } from './requestContext'
 
 const KEY = 'vora-secret-key'
@@ -83,5 +84,63 @@ describe('FK-R02 켜짐 + 헤더 없음 = 지금과 같다', () => {
     it('게이트 첫 줄은 동기: 헤더 없으면 getConfig 도 부르지 않는다', async () => {
         await run({})
         expect(mockMetering.getConfig).toHaveBeenCalledTimes(1) // register 시점 1회뿐
+    })
+})
+
+describe('W3 카운터 로그 줄', () => {
+    beforeEach(() => jest.useFakeTimers())
+    afterEach(() => jest.useRealTimers())
+
+    it('1분마다 늘어난 카운터만 warn 1줄, 늘어난 게 없으면 0줄, 프로세스당 한 번만 시작', () => {
+        config(true)
+        let counters: Record<string, number> = { saturated: 2 }
+        mockMetering.getCounters = jest.fn(() => ({ ...counters }))
+        // 위 테스트의 registerMeteringGate 가 이미 이 모듈에서 로그를 시작했으므로 새 모듈로 본다.
+        let start!: (role: 'web' | 'worker', ms: number) => void
+        jest.isolateModules(() => {
+            start = require('./register').startMeteringCounterLog
+        })
+        start('worker', 60_000)
+        start('worker', 60_000)
+        jest.advanceTimersByTime(60_000)
+        expect(logger.warn).not.toHaveBeenCalled()
+        counters = { saturated: 5, cooldown_skip: 1 }
+        jest.advanceTimersByTime(60_000)
+        expect(logger.warn).toHaveBeenCalledTimes(1)
+        expect((logger.warn as jest.Mock).mock.calls[0][0]).toBe('[metering] counters (worker, 60s) {"saturated":3,"cooldown_skip":1}')
+    })
+
+    const fresh = () => {
+        let mod!: typeof import('./register')
+        jest.isolateModules(() => {
+            mod = require('./register')
+        })
+        return mod
+    }
+
+    it('켜짐이면 registerMeteringGate 가 web 로그 줄을 시작한다', () => {
+        config(true)
+        let counters: Record<string, number> = {}
+        mockMetering.getCounters = jest.fn(() => ({ ...counters }))
+        fresh().registerMeteringGate({ post: jest.fn(), use: jest.fn() } as any)
+        counters = { admit_fail: 1 }
+        jest.advanceTimersByTime(60_000)
+        expect((logger.warn as jest.Mock).mock.calls[0][0]).toBe('[metering] counters (web, 60s) {"admit_fail":1}')
+    })
+
+    it('꺼짐이면 타이머도 로그 줄도 없다', () => {
+        config(false)
+        let counters: Record<string, number> = {}
+        mockMetering.getCounters = jest.fn(() => ({ ...counters }))
+        fresh().startMeteringCounterLog('worker', 60_000)
+        counters = { admit_fail: 9 }
+        jest.advanceTimersByTime(120_000)
+        expect(logger.warn).not.toHaveBeenCalled()
+        expect(jest.getTimerCount()).toBe(0)
+    })
+
+    it('worker 는 warmUp 바로 뒤에 worker 로그 줄을 시작한다', () => {
+        const src = require('fs').readFileSync(require('path').join(__dirname, '../commands/worker.ts'), 'utf8')
+        expect(src).toMatch(/metering\.warmUp\(\)\s*\n\s*startMeteringCounterLog\('worker'\)/)
     })
 })
