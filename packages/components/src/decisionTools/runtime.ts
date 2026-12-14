@@ -1,6 +1,7 @@
 import { createHash } from 'crypto'
 import { DecisionToolsConfig, getDecisionToolName, hasDecisionToolIdentity } from './config'
 import { summarizeDecisionToolDescription } from './description'
+import { recordExternalCall } from '../metering'
 
 const PERSONAL_RAG = 'vora_tool_knowledge_base_myfolder'
 const POLICY_VERSION = '3'
@@ -191,6 +192,13 @@ export class DecisionToolsRuntime {
                     }
                 })
                 const result = await this.request({ model: this.options.config.modelName, state, questions }, started)
+                recordExternalCall({
+                    callId: result?.id,
+                    model: this.options.config.modelName,
+                    costUsd: result?.usage?.cost,
+                    usage: result?.usage,
+                    status: 'OK'
+                })
                 // A late response must not revive a cancelled prediction or outlive the decision budget.
                 throwIfAborted(this.options.signal)
                 if (this.spentMs + Date.now() - started >= BUDGET_MS) return this.fallback('timeout')

@@ -13,6 +13,7 @@ import {
 } from '../../../src/utils'
 import { isValidUUID, isValidURL } from '../../../src/validator'
 import { v4 as uuidv4 } from 'uuid'
+import { withChildHeaders } from '../../../src/metering'
 
 class AgentAsTool_Tools implements INode {
     label: string
@@ -335,11 +336,11 @@ class AgentflowTool extends StructuredTool {
 
         const options = {
             method: 'POST',
-            headers: {
+            headers: withChildHeaders({
                 'Content-Type': 'application/json',
                 'flowise-tool': 'true',
                 ...this.headers
-            },
+            }),
             body: JSON.stringify(body)
         }
 

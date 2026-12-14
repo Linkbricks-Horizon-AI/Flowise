@@ -13,6 +13,7 @@ import {
 } from '../../../src/Interface'
 import { AIMessage, BaseMessage, HumanMessage } from '@langchain/core/messages'
 import { v4 as uuidv4 } from 'uuid'
+import { withChildHeaders } from '../../../src/metering'
 
 class ExecuteFlow_SeqAgents implements INode {
     label: string
@@ -229,10 +230,10 @@ class ExecuteFlow_SeqAgents implements INode {
 
             const callOptions = {
                 method: 'POST',
-                headers: {
+                headers: withChildHeaders({
                     'Content-Type': 'application/json',
                     ...headers
-                },
+                }),
                 body: JSON.stringify(body)
             }
 
