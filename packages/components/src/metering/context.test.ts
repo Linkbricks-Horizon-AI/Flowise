@@ -1,0 +1,89 @@
+import {
+    childHeaders,
+    generateCap,
+    generateNonce,
+    getContext,
+    runWithContext,
+    withChildHeaders,
+    type MeteringRuntimeContext
+} from './context'
+
+const ctx: MeteringRuntimeContext = {
+    v: 1,
+    client: 'vora',
+    step: 'chat:s1',
+    attempt: 'att-1',
+    nonce: 'abcdef012345',
+    user: 'u-1',
+    date: '2026-12-14',
+    feature: 'CHAT',
+    mode: 'CHG',
+    cap: 'c'.repeat(32),
+    child: false,
+    ns: 'm:stg'
+}
+
+describe('metering context', () => {
+    it('no context: getContext undefined and childHeaders is exactly {}', () => {
+        expect(getContext()).toBeUndefined()
+        expect(childHeaders()).toEqual({})
+        expect(Object.keys(childHeaders())).toHaveLength(0)
+    })
+
+    it('runWithContext exposes the context across awaits and restores afterwards', async () => {
+        const seen = await runWithContext(ctx, async () => {
+            await new Promise((r) => setTimeout(r, 5))
+            return getContext()
+        })
+        expect(seen).toBe(ctx)
+        expect(getContext()).toBeUndefined()
+    })
+
+    it('childHeaders: step, cap, attempt={attempt}.{nonce}, ns in that order', () => {
+        runWithContext(ctx, () => {
+            const h = childHeaders()
+            expect(Object.entries(h)).toEqual([
+                ['x-meter-step', 'chat:s1'],
+                ['x-meter-cap', 'c'.repeat(32)],
+                ['x-meter-attempt', 'att-1.abcdef012345'],
+                ['x-meter-ns', 'm:stg']
+            ])
+        })
+    })
+
+    it('generators: cap = 32 hex, nonce = 12 hex, different each time', () => {
+        expect(generateCap()).toMatch(/^[0-9a-f]{32}$/)
+        expect(generateNonce()).toMatch(/^[0-9a-f]{12}$/)
+        expect(generateCap()).not.toBe(generateCap())
+    })
+
+    describe('withChildHeaders', () => {
+        const user = { 'Content-Type': 'application/json', 'X-Meter-Cap': 'evil', Authorization: 'Bearer k', 'x-meter-step': 'forged' }
+
+        it('no context: returns the very same object (same keys, same order, untouched)', () => {
+            expect(withChildHeaders(user)).toBe(user)
+            expect(Object.keys(user)).toEqual(['Content-Type', 'X-Meter-Cap', 'Authorization', 'x-meter-step'])
+        })
+
+        it('with context: drops every case variant of x-meter-*, keeps the rest in order, appends the 4 real headers last', () => {
+            const out = runWithContext(ctx, () => withChildHeaders(user))
+            expect(Object.keys(out)).toEqual([
+                'Content-Type',
+                'Authorization',
+                'x-meter-step',
+                'x-meter-cap',
+                'x-meter-attempt',
+                'x-meter-ns'
+            ])
+            expect(out['x-meter-cap']).toBe('c'.repeat(32))
+            expect(out['x-meter-step']).toBe('chat:s1')
+            expect(user['X-Meter-Cap']).toBe('evil') // input is not mutated
+        })
+
+        it('only the x-meter- prefix is stripped (look-alikes stay)', () => {
+            const out = runWithContext(ctx, () => withChildHeaders({ 'x-meterx': '1', 'my-x-meter-a': '2', 'X-METER-NS': 'bad' }))
+            expect(out).toMatchObject({ 'x-meterx': '1', 'my-x-meter-a': '2', 'x-meter-ns': 'm:stg' })
+            expect(Object.keys(out)).not.toContain('X-METER-NS')
+        })
+    })
+})

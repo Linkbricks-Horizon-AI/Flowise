@@ -1,0 +1,65 @@
+import { AsyncLocalStorage } from 'async_hooks'
+import { randomBytes } from 'crypto'
+
+/** web → worker 로 job 데이터의 최상위 `metering` 칸에 실리는 문맥(평범한 JSON). `ns` 는 요청 시점의 헤더 `k` 로, 끝까지 같은 값을 쓴다. */
+export interface MeteringJobContext {
+    v: 1
+    client: 'vora'
+    step: string
+    attempt: string
+    nonce?: string
+    user: string
+    date: string
+    feature: string
+    mode: 'CHG' | 'SYS'
+    cap: string
+    child: boolean
+    ns: string
+}
+
+export type MeteringRuntimeContext = MeteringJobContext & { nonce: string }
+
+// 같은 프로세스에서 모듈이 두 번 적재돼도 ALS 가 하나이도록 globalThis 에 둔다. 처음 쓸 때 만든다(적재 시 부작용 없음).
+const ALS_KEY = Symbol.for('flowise.metering.als')
+type Store = AsyncLocalStorage<MeteringRuntimeContext>
+const holder = globalThis as unknown as Record<symbol, Store | undefined>
+
+export function runWithContext<T>(ctx: MeteringRuntimeContext, fn: () => T): T {
+    const als = (holder[ALS_KEY] ??= new AsyncLocalStorage<MeteringRuntimeContext>())
+    return als.run(ctx, fn)
+}
+
+/** 문맥이 없으면 undefined. ALS 를 만들지 않는다. */
+export function getContext(): MeteringRuntimeContext | undefined {
+    return holder[ALS_KEY]?.getStore()
+}
+
+/** 자식 흐름 요청 헤더. 문맥이 없으면 `{}` — 기존 요청과 같은 바이트. */
+export function childHeaders(): Record<string, string> {
+    const ctx = getContext()
+    if (!ctx) return {}
+    return {
+        'x-meter-step': ctx.step,
+        'x-meter-cap': ctx.cap,
+        'x-meter-attempt': `${ctx.attempt}.${ctx.nonce}`,
+        // 자식 입구가 hold 키를 만들 접두어. 요청 시점의 헤더 k 와 같은 값이다.
+        'x-meter-ns': ctx.ns
+    }
+}
+
+const METER_HEADER_PREFIX = /^x-meter-/i
+
+/**
+ * 자식 요청 헤더에 x-meter-* 4개를 맨 끝에 붙인다. 사용자가 넣은 `x-meter-*` 는 대소문자 변형까지 모두 지운다 —
+ * `X-Meter-Cap` 와 `x-meter-cap` 가 따로 남으면 전송 시 "evil, real" 로 합쳐질 수 있다.
+ * 문맥이 없으면 입력 객체를 그대로(같은 참조) 돌려준다 — 기존 요청과 같은 바이트.
+ */
+export function withChildHeaders<T extends Record<string, string>>(headers: T): Record<string, string> {
+    const meter = childHeaders()
+    if (Object.keys(meter).length === 0) return headers
+    const kept = Object.entries(headers).filter(([name]) => !METER_HEADER_PREFIX.test(name))
+    return { ...Object.fromEntries(kept), ...meter }
+}
+
+export const generateCap = () => randomBytes(16).toString('hex')
+export const generateNonce = () => randomBytes(6).toString('hex')
