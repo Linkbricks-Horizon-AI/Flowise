@@ -35,7 +35,7 @@ const setConfig = (stage: 'HOLD' | 'GATE', enabled = true) =>
     mockMetering.getConfig.mockReturnValue({
         enabled,
         stage,
-        clients: { vora: { keyHashes: [KEY_HASH], metered: true } },
+        keyHashes: { 'm:stg': KEY_HASH.slice('sha256:'.length), 'm:prd': KEY_HASH.slice('sha256:'.length) },
         redisUrl: 'redis://127.0.0.1:1'
     })
 
@@ -75,6 +75,46 @@ describe('FK-U03 key 가 VORA 가 아니면 헤더를 믿지 않는다', () => {
         expect(mockMetering.admit).not.toHaveBeenCalled()
         expect(mockMetering.lookupChild).not.toHaveBeenCalled()
         expect(mockMetering.incrCounter).toHaveBeenCalledWith('skip_foreign_key')
+    })
+})
+
+describe('환경마다 key 와 장부를 짝 짓는다 (스테이징 key 로 운영 장부를 건드릴 수 없다)', () => {
+    const STG_KEY = 'vora-stg-key'
+    const PRD_KEY = 'vora-prd-key'
+    const hex = (key: string) => createHash('sha256').update(key).digest('hex')
+    beforeEach(() =>
+        mockMetering.getConfig.mockReturnValue({
+            enabled: true,
+            stage: 'HOLD',
+            keyHashes: { 'm:stg': hex(STG_KEY), 'm:prd': hex(PRD_KEY) },
+            redisUrls: {}
+        })
+    )
+    const send = (key: string, k: string) =>
+        request(build().app).post('/api/v1/prediction/x').set('x-vora-meter', header({ k })).set('Authorization', `Bearer ${key}`).send({})
+
+    it.each([
+        ['스테이징 key + 운영 장부', STG_KEY, 'm:prd'],
+        ['운영 key + 스테이징 장부', PRD_KEY, 'm:stg']
+    ])('%s: Redis 호출 0, 통과, skip_foreign_key', async (_n, key, k) => {
+        expect((await send(key, k)).status).toBe(200)
+        expect(mockMetering.admit).not.toHaveBeenCalled()
+        expect(mockMetering.incrCounter).toHaveBeenCalledWith('skip_foreign_key')
+    })
+
+    it.each([
+        ['스테이징 key + 스테이징 장부', STG_KEY, 'm:stg'],
+        ['운영 key + 운영 장부', PRD_KEY, 'm:prd']
+    ])('%s: 그 장부로 admit', async (_n, key, k) => {
+        admitResult('ADMITTED')
+        expect((await send(key, k)).status).toBe(200)
+        expect(mockMetering.admit).toHaveBeenCalledTimes(1)
+        expect(mockMetering.admit.mock.calls[0][0]).toMatchObject({ ns: k })
+    })
+
+    it('설정되지 않은 장부(m:dev): 어떤 key 든 Redis 호출 0', async () => {
+        expect((await send(STG_KEY, 'm:dev')).status).toBe(200)
+        expect(mockMetering.admit).not.toHaveBeenCalled()
     })
 })
 
@@ -225,7 +265,8 @@ describe('FK-U08 KV 끊김·느림 (실제 admit)', () => {
         process.env.METERING_STAGE = 'HOLD'
         process.env.METERING_REDIS_URL_STG = url
         process.env.METERING_REDIS_URL_PRD = process.env.METERING_REDIS_URL_STG
-        process.env.METERING_CLIENTS = JSON.stringify({ vora: { keyHashes: [KEY_HASH], metered: true } })
+        process.env.METERING_VORA_KEY_HASH_STG = KEY_HASH
+        process.env.METERING_VORA_KEY_HASH_PRD = KEY_HASH
         mockMetering.getConfig.mockImplementation(real.getConfig)
         mockMetering.admit.mockImplementation(real.admit)
     }

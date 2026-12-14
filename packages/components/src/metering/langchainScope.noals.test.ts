@@ -19,7 +19,8 @@ const ENV = {
     METERING_STAGE: 'HOLD',
     METERING_REDIS_URL_STG: 'redis://localhost:6379',
     METERING_REDIS_URL_PRD: 'redis://localhost:6379',
-    METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
+    METERING_VORA_KEY_HASH_STG: HASH,
+    METERING_VORA_KEY_HASH_PRD: HASH
 }
 const ctx = {
     v: 1 as const,

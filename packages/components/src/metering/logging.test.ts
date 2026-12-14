@@ -4,13 +4,12 @@ import { runWithRecorder } from './langchainScope'
 import { createRecorder } from './recorder'
 import { admit, closeRedis, lookupChild, recordCall, resetCounters } from './redis'
 
-// FK-U13 (components 쪽): 어떤 실패 경로에서도 비밀(cap·사용자 id·헤더 JSON·키 해시·METERING_CLIENTS·Redis 자격증명)이 로그에 안 남는다.
+// FK-U13 (components 쪽): 어떤 실패 경로에서도 비밀(cap·사용자 id·헤더 JSON·키 해시·Redis 자격증명)이 로그에 안 남는다.
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const HASH = `sha256:${'b'.repeat(64)}`
 const CAP = 'f0e1d2c3b4a5968778695a4b3c2d1e0f'
 const USER = 'user-secret-123'
 const PASSWORD = 's3cretpw'
-const CLIENTS = JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
 const HEADER_JSON = JSON.stringify({
     v: 1,
     u: USER,
@@ -79,13 +78,14 @@ const logged = () =>
         )
         .join('\n')
 
-const setUrl = (url: string, clients = CLIENTS) => {
+const setUrl = (url: string, keyHash = HASH) => {
     Object.assign(process.env, {
         ENABLE_METERING: 'true',
         METERING_STAGE: 'HOLD',
         METERING_REDIS_URL_STG: url,
         METERING_REDIS_URL_PRD: url,
-        METERING_CLIENTS: clients
+        METERING_VORA_KEY_HASH_STG: keyHash,
+        METERING_VORA_KEY_HASH_PRD: keyHash
     })
     resetConfigState()
     closeRedis()
@@ -98,7 +98,14 @@ beforeEach(() => {
 afterEach(() => {
     closeRedis()
     spies.forEach((s) => s.mockRestore())
-    for (const k of ['ENABLE_METERING', 'METERING_STAGE', 'METERING_REDIS_URL_STG', 'METERING_REDIS_URL_PRD', 'METERING_CLIENTS'])
+    for (const k of [
+        'ENABLE_METERING',
+        'METERING_STAGE',
+        'METERING_REDIS_URL_STG',
+        'METERING_REDIS_URL_PRD',
+        'METERING_VORA_KEY_HASH_STG',
+        'METERING_VORA_KEY_HASH_PRD'
+    ])
         delete process.env[k]
 })
 
@@ -113,7 +120,8 @@ const drive = async () => {
 }
 
 const expectClean = (text: string) => {
-    for (const secret of [CAP, USER, HEADER_JSON, CLIENTS, HASH, PASSWORD, 'redis://', 'rediss://']) expect(text).not.toContain(secret)
+    for (const secret of [CAP, USER, HEADER_JSON, HASH, HASH.slice('sha256:'.length), PASSWORD, 'redis://', 'rediss://'])
+        expect(text).not.toContain(secret)
 }
 
 describe('FK-U13: no secrets in logs', () => {
@@ -131,13 +139,10 @@ describe('FK-U13: no secrets in logs', () => {
         expectClean(logged())
     })
 
-    it('invalid METERING_CLIENTS (which contains the key hash) is reported without its content', () => {
-        setUrl('redis://127.0.0.1:6399', `{"vora":{"keyHashes":["${HASH}"],"metered":"yes"}}`)
+    it('a malformed key hash is reported by env name, without its content', () => {
+        setUrl('redis://127.0.0.1:6399', `${HASH}garbage`)
         void admit(admitArgs)
-        expect(logged()).toContain('METERING_CLIENTS')
-        expectClean(logged())
-        setUrl('redis://127.0.0.1:6399', `${CLIENTS}garbage`)
-        void admit(admitArgs)
+        expect(logged()).toContain('METERING_VORA_KEY_HASH_STG')
         expectClean(logged())
     })
 

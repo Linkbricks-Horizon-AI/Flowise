@@ -80,7 +80,8 @@ const setEnv = (extra: Record<string, string> = {}) => {
         METERING_STAGE: 'HOLD',
         METERING_REDIS_URL_STG: URL,
         METERING_REDIS_URL_PRD: URL,
-        METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } }),
+        METERING_VORA_KEY_HASH_STG: HASH,
+        METERING_VORA_KEY_HASH_PRD: HASH,
         ...extra
     })
 }
@@ -89,7 +90,8 @@ const ENV_KEYS = [
     'METERING_STAGE',
     'METERING_REDIS_URL_STG',
     'METERING_REDIS_URL_PRD',
-    'METERING_CLIENTS',
+    'METERING_VORA_KEY_HASH_STG',
+    'METERING_VORA_KEY_HASH_PRD',
     'REDIS_URL',
     'REDIS_HOST'
 ]

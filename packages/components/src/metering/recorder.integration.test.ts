@@ -91,7 +91,8 @@ suite('recorder against real Redis + real ChatOpenAI', () => {
             ENABLE_METERING: 'true',
             METERING_STAGE: 'HOLD',
             [urlEnv(ns)]: DB_URL,
-            METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
+            METERING_VORA_KEY_HASH_STG: HASH,
+            METERING_VORA_KEY_HASH_PRD: HASH
         })
         resetConfigState()
         redis = new Redis(DB_URL as string)
@@ -113,7 +114,8 @@ suite('recorder against real Redis + real ChatOpenAI', () => {
         }
         closeRedis()
         redis.disconnect()
-        for (const k of ['ENABLE_METERING', 'METERING_STAGE', urlEnv(ns), 'METERING_CLIENTS']) delete process.env[k]
+        for (const k of ['ENABLE_METERING', 'METERING_STAGE', urlEnv(ns), 'METERING_VORA_KEY_HASH_STG', 'METERING_VORA_KEY_HASH_PRD'])
+            delete process.env[k]
     })
 
     it('FK-I09: a streamed OpenRouter-shaped answer lands in the hold at 1x cost', async () => {

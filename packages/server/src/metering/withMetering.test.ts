@@ -25,7 +25,8 @@ const enable = () => {
     process.env.METERING_STAGE = 'HOLD'
     process.env.METERING_REDIS_URL_STG = 'redis://127.0.0.1:1'
     process.env.METERING_REDIS_URL_PRD = process.env.METERING_REDIS_URL_STG
-    process.env.METERING_CLIENTS = JSON.stringify({ vora: { keyHashes: [`sha256:${'a'.repeat(64)}`], metered: true } })
+    process.env.METERING_VORA_KEY_HASH_STG = `sha256:${'a'.repeat(64)}`
+    process.env.METERING_VORA_KEY_HASH_PRD = `sha256:${'a'.repeat(64)}`
 }
 
 beforeEach(() => {

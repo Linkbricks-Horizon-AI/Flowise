@@ -19,7 +19,7 @@ const config = (enabled: boolean) =>
     mockMetering.getConfig.mockReturnValue({
         enabled,
         stage: 'HOLD',
-        clients: { vora: { keyHashes: [KEY_HASH], metered: true } },
+        keyHashes: { 'm:stg': KEY_HASH.slice('sha256:'.length), 'm:prd': KEY_HASH.slice('sha256:'.length) },
         redisUrl: 'redis://127.0.0.1:1'
     })
 

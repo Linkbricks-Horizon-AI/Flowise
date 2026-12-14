@@ -1,4 +1,4 @@
-export { getConfig, type ClientRule, type MeteringConfig, type MeteringStage } from './config'
+export { getConfig, type MeteringConfig, type MeteringStage } from './config'
 export {
     childHeaders,
     withChildHeaders,

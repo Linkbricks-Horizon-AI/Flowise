@@ -34,12 +34,11 @@ const header = (over: Record<string, unknown> = {}) =>
         ...over
     })
 
-const clientsJson = JSON.stringify({ vora: { keyHashes: [KEY_HASH], metered: true } })
 const setConfig = (stage: 'HOLD' | 'GATE') =>
     mockMetering.getConfig.mockReturnValue({
         enabled: true,
         stage,
-        clients: { vora: { keyHashes: [KEY_HASH], metered: true } },
+        keyHashes: { 'm:stg': KEY_HASH.slice('sha256:'.length), 'm:prd': KEY_HASH.slice('sha256:'.length) },
         redisUrl: 'redis://127.0.0.1:1'
     })
 
@@ -151,7 +150,7 @@ describe('QA4 FK-U13 로그에 민감 값이 없다', () => {
     afterEach(() => spies.forEach((s) => s.mockRestore()))
 
     const logged = () => JSON.stringify([...spies.map((s) => s.mock.calls), ...Object.values(mockLogger).map((l) => l.mock.calls)])
-    const forbidden = () => [header(), CAP, USER, clientsJson, KEY_HASH, KEY_HASH.slice(7), KEY]
+    const forbidden = () => [header(), CAP, USER, KEY_HASH, KEY_HASH.slice(7), KEY]
 
     it.each([
         ['정상 헤더(cap 발급)', async () => mockMetering.admit.mockResolvedValue({ code: 'ADMITTED', cap: CAP }), header()],
@@ -175,7 +174,8 @@ describe('QA4 FK-U13 로그에 민감 값이 없다', () => {
             process.env.METERING_STAGE = 'GATE'
             process.env.METERING_REDIS_URL_STG = `redis://:pw-secret@127.0.0.1:${(server.address() as net.AddressInfo).port}`
             process.env.METERING_REDIS_URL_PRD = process.env.METERING_REDIS_URL_STG
-            process.env.METERING_CLIENTS = clientsJson
+            process.env.METERING_VORA_KEY_HASH_STG = KEY_HASH
+            process.env.METERING_VORA_KEY_HASH_PRD = KEY_HASH
             mockMetering.getConfig.mockImplementation(real.getConfig)
             mockMetering.admit.mockImplementation(real.admit)
             const { app } = build()

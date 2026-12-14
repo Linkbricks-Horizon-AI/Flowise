@@ -17,10 +17,12 @@ const bearerOf = (req: Request): string => {
     return auth.split('Bearer ').pop() ?? ''
 }
 
-const isVoraKey = (req: Request, keyHashes: string[]): boolean => {
+/** 이 환경(ns) 의 VORA key 로 온 요청인가. 다른 환경의 key 는 이 환경 장부에 기록하지 않는다. */
+const isVoraKeyFor = (req: Request, config: metering.MeteringConfig, ns: string): boolean => {
+    const expected = Object.prototype.hasOwnProperty.call(config.keyHashes, ns) ? config.keyHashes[ns] : undefined
     const bearer = bearerOf(req)
-    if (!bearer) return false
-    return keyHashes.includes(`sha256:${createHash('sha256').update(bearer).digest('hex')}`)
+    if (!expected || !bearer) return false
+    return createHash('sha256').update(bearer).digest('hex') === expected
 }
 
 type Decision = { kind: 'pass' } | { kind: 'context'; ctx: metering.MeteringJobContext } | { kind: 'block' }
@@ -33,8 +35,7 @@ async function decideTop(req: Request, raw: string): Promise<Decision> {
         metering.incrCounter('skip_invalid_header')
         return PASS
     }
-    const vora = config.clients.vora
-    if (!vora || !isVoraKey(req, vora.keyHashes)) {
+    if (!isVoraKeyFor(req, config, h.ns)) {
         metering.incrCounter('skip_foreign_key')
         return PASS
     }
@@ -47,7 +48,7 @@ async function decideTop(req: Request, raw: string): Promise<Decision> {
         user: h.u,
         date: h.d,
         client: 'vora',
-        metered: vora.metered,
+        metered: true,
         mode,
         fx: h.fx,
         mult: h.m,

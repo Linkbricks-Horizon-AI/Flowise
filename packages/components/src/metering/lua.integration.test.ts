@@ -67,7 +67,8 @@ suite('metering Lua against a real Redis', () => {
             METERING_STAGE: 'HOLD',
             [urlEnv(ns)]: DB_URL,
             [urlEnv(otherNs)]: DB_URL,
-            METERING_CLIENTS: JSON.stringify({ vora: { keyHashes: [HASH], metered: true } })
+            METERING_VORA_KEY_HASH_STG: HASH,
+            METERING_VORA_KEY_HASH_PRD: HASH
         })
         redis = new Redis(DB_URL as string)
         // 이 DB 를 이 테스트가 쓰는 것으로 표시해 둔다. 표시 없이 키가 있으면 다른 데이터로 보고 지우지 않고 멈춘다.
@@ -91,7 +92,15 @@ suite('metering Lua against a real Redis', () => {
         }
         closeRedis()
         redis.disconnect()
-        for (const k of ['ENABLE_METERING', 'METERING_STAGE', urlEnv(ns), urlEnv(otherNs), 'METERING_CLIENTS']) delete process.env[k]
+        for (const k of [
+            'ENABLE_METERING',
+            'METERING_STAGE',
+            urlEnv(ns),
+            urlEnv(otherNs),
+            'METERING_VORA_KEY_HASH_STG',
+            'METERING_VORA_KEY_HASH_PRD'
+        ])
+            delete process.env[k]
     })
 
     it('FK-I01: admit ADMITTED creates the 10-field hold with TTL 86400 and a holds score', async () => {

@@ -3,7 +3,7 @@ import { prepareSandboxVars } from './utils'
 const KEYS = [
     'METERING_REDIS_URL_STG',
     'METERING_REDIS_URL_PRD',
-    'METERING_CLIENTS',
+    'METERING_VORA_KEY_HASH_STG',
     'METERING_STAGE',
     'metering_lower',
     'MY_VAR',
@@ -24,7 +24,7 @@ describe('FK-U14: METERING_ env is hidden from flow authors (runtime variables)'
             [
                 'METERING_REDIS_URL_STG',
                 'METERING_REDIS_URL_PRD',
-                'METERING_CLIENTS',
+                'METERING_VORA_KEY_HASH_STG',
                 'METERING_STAGE',
                 'metering_lower',
                 'METERING_UNSET'
@@ -37,7 +37,7 @@ describe('FK-U14: METERING_ env is hidden from flow authors (runtime variables)'
         expect(vars).toEqual({
             METERING_REDIS_URL_STG: '',
             METERING_REDIS_URL_PRD: '',
-            METERING_CLIENTS: '',
+            METERING_VORA_KEY_HASH_STG: '',
             METERING_STAGE: '',
             metering_lower: '',
             METERING_UNSET: ''
