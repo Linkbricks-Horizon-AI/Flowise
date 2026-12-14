@@ -101,6 +101,27 @@ function retire(h: Holder): void {
     if (!isCurrent(h)) return
     holders.delete(h.url)
     cooldownUntil.set(h.url, Date.now() + COOLDOWN_MS)
+    // 쿨다운 동안 새 연결을 미리 맺어 둔다 — 쿨다운이 끝난 첫 요청이 연결 시간(원격 TLS 는 마감보다 길다)에 막히지 않게.
+    startConnect(getHolder(h.url))
+}
+
+function startConnect(h: Holder): void {
+    if (h.client.status === 'wait') h.connecting = h.client.connect().catch(() => undefined)
+}
+
+/**
+ * 시작할 때 설정된 모든 주소에 연결을 미리 맺는다. 첫 요청이 연결 시간을 마감(250ms) 안에서 기다리다
+ * 쿨다운에 걸려 기록 없이 통과하는 것을 막는다. 꺼져 있으면 아무것도 하지 않는다. 실패해도 던지지 않는다.
+ */
+export function warmUp(): void {
+    try {
+        const config = getConfig()
+        reconcile(config)
+        if (!config.enabled) return
+        for (const url of new Set(Object.values(config.redisUrls))) startConnect(getHolder(url))
+    } catch {
+        incrCounter('warmup_error')
+    }
 }
 
 /**
@@ -123,9 +144,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 async function ensureReady(h: Holder, deadline: number): Promise<boolean> {
     const status = (): string => h.client.status
     if (status() === 'ready') return true
-    if (status() === 'wait') h.connecting = h.client.connect().catch(() => undefined)
-    // 끊겨서 재연결 중이면 기다리지 않고 바로 실패한다(지연 0).
-    else if (!h.connecting || status() !== 'connecting') return false
+    if (status() === 'wait') startConnect(h)
+    // 우리가 맺는 중인 연결(connecting → connect → ready)만 마감 안에서 기다린다. 끊겨서 재연결 중이면 바로 실패한다(지연 0).
+    else if (!h.connecting || (status() !== 'connecting' && status() !== 'connect')) return false
     await withTimeout(h.connecting as Promise<void>, Math.max(0, deadline - Date.now())).catch(() => undefined)
     return status() === 'ready'
 }

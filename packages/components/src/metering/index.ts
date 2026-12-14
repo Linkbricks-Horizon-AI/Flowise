@@ -20,6 +20,6 @@ export {
 } from './header'
 export { isValidNs, kstHourKey, meterKeys } from './keys'
 export type { AdmitArgs, CallArgs } from './lua'
-export { admit, getCounters, incrCounter, lookupChild, recordCall, type AdmitResult, type CallResult } from './redis'
+export { admit, getCounters, incrCounter, lookupChild, recordCall, warmUp, type AdmitResult, type CallResult } from './redis'
 export { runWithRecorder } from './langchainScope'
 export { recordExternalCall, type ExternalCall } from './recorder'

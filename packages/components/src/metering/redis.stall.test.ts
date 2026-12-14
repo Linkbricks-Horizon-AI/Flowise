@@ -137,9 +137,9 @@ describe('stalled Redis (connection open, no replies)', () => {
         expect(fake.state.evalCount).toBeGreaterThan(0)
         expect(fake.state.evalCount).toBeLessThanOrEqual(64)
         expect(getCounters().saturated).toBeGreaterThanOrEqual(900)
-        // 타임아웃 난 클라이언트는 폐기(연결 종료)됐다
+        // 타임아웃 난 클라이언트는 폐기(연결 종료)됐고, 쿨다운 동안 쓸 새 연결 하나만 미리 열려 있다
         await sleep(50)
-        expect(fake.state.closed).toBe(fake.state.connections)
+        expect(fake.state.closed).toBe(fake.state.connections - 1)
 
         // 쿨다운 중: 새 연결도 새 명령도 없이 즉시 null
         const connectionsBefore = fake.state.connections
@@ -155,7 +155,8 @@ describe('stalled Redis (connection open, no replies)', () => {
         fake.state.stall = false
         nowOffset = 60_000
         expect(await admit(args(5001))).toEqual({ code: 'ADMITTED', cap: CAP })
-        expect(fake.state.connections).toBe(connectionsBefore + 1)
+        // 미리 맺어 둔 연결을 그대로 쓴다 — 복구 첫 요청이 연결 시간을 기다리지 않는다
+        expect(fake.state.connections).toBe(connectionsBefore)
     })
 
     it('one end-to-end deadline: readiness at ~190ms plus a stalled command still returns within the overall deadline', async () => {

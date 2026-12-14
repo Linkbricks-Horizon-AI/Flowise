@@ -32,6 +32,7 @@ describe('FK-R01 꺼짐이면 아무것도 등록하지 않는다', () => {
         registerMeteringGate(app)
         expect(app.post).not.toHaveBeenCalled()
         expect(app.use).not.toHaveBeenCalled()
+        expect(mockMetering.warmUp).not.toHaveBeenCalled()
     })
 
     it('켜짐이면 prediction 두 경로에만 등록', () => {
@@ -41,6 +42,12 @@ describe('FK-R01 꺼짐이면 아무것도 등록하지 않는다', () => {
         expect(app.post).toHaveBeenCalledTimes(1)
         expect(app.post.mock.calls[0][0]).toEqual(['/api/v1/prediction', '/api/v1/prediction/:id'])
         expect(app.use).not.toHaveBeenCalled()
+    })
+
+    it('켜짐이면 시작할 때 Redis 연결을 한 번 미리 맺는다', () => {
+        config(true)
+        registerMeteringGate({ post: jest.fn(), use: jest.fn() } as any)
+        expect(mockMetering.warmUp).toHaveBeenCalledTimes(1)
     })
 })
 

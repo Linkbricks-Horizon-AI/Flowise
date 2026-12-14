@@ -10,6 +10,7 @@ import { AbortControllerPool } from '../AbortControllerPool'
 import { UsageCacheManager } from '../UsageCacheManager'
 import { IdentityManager } from '../IdentityManager'
 import { getWorkerConcurrency } from '../queue/workerConcurrency'
+import { metering } from 'flowise-components'
 
 interface CustomListener extends QueueEventsListener {
     abort: (args: { id: string }, id: string) => void
@@ -43,6 +44,8 @@ export default class Worker extends BaseCommand {
         const predictionWorker = predictionQueue.createWorker(predictionConcurrency)
         this.predictionWorkerId = predictionWorker.id
         logger.info(`Prediction Worker ${this.predictionWorkerId} created (concurrency=${predictionConcurrency})`)
+        // 미터링이 켜져 있으면 첫 job 전에 Redis 연결을 미리 맺는다(꺼져 있으면 아무것도 하지 않는다).
+        metering.warmUp()
 
         const queueEvents = predictionQueue.getQueueEvents()
 

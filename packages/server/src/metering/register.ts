@@ -8,5 +8,6 @@ export function registerMeteringGate(app: Application): void {
     const config = metering.getConfig()
     if (!config.enabled) return
     app.post(['/api/v1/prediction', '/api/v1/prediction/:id'], createGate())
+    metering.warmUp()
     logger.info(`[metering] enabled (${config.stage})`)
 }

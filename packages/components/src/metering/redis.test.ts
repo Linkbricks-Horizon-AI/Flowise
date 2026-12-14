@@ -8,8 +8,11 @@ let mockHang = false
 // 이 주소의 연결만 응답하지 않는다(환경별 장애 격리 확인용).
 const mockHangUrls = new Set<string>()
 const mockDisconnected: string[] = []
+const mockConnects: string[] = []
 // 이 주소의 연결은 준비되지 않은 채 멈춘다.
 const mockSlowConnectUrls = new Set<string>()
+// 이 주소의 연결은 소켓이 열린 상태(connect)를 잠시 거친 뒤 준비된다(ioredis: connecting → connect → ready).
+const mockConnectStateUrls = new Set<string>()
 let mockReply: unknown = undefined
 let mockHmget: unknown[] = ['k'.repeat(32), 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vora']
 const mockHandlers: Record<string, ((...a: unknown[]) => void)[]> = {}
@@ -27,9 +30,19 @@ jest.mock('ioredis', () => {
             return this
         }
         connect() {
+            mockConnects.push(this.url)
             if (mockSlowConnectUrls.has(this.url)) {
                 this.status = 'connecting'
                 return new Promise(() => undefined)
+            }
+            if (mockConnectStateUrls.has(this.url)) {
+                this.status = 'connect'
+                return new Promise<void>((resolve) =>
+                    setTimeout(() => {
+                        this.status = 'ready'
+                        resolve()
+                    }, 20)
+                )
             }
             this.status = 'ready'
             return Promise.resolve()
@@ -55,7 +68,7 @@ jest.mock('ioredis', () => {
 })
 
 import { getConfig } from './config'
-import { admit, closeRedis, getCounters, lookupChild, recordCall, resetCounters } from './redis'
+import { admit, closeRedis, getCounters, lookupChild, recordCall, resetCounters, warmUp } from './redis'
 
 const HASH = `sha256:${'a'.repeat(64)}`
 const URL = 'redis://metering-host:6379'
@@ -114,6 +127,7 @@ beforeEach(() => {
     mockHang = false
     mockHangUrls.clear()
     mockSlowConnectUrls.clear()
+    mockConnectStateUrls.clear()
     mockReply = undefined
     mockHmget = ['k'.repeat(32), 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vora']
     for (const k of Object.keys(mockHandlers)) delete mockHandlers[k]
@@ -121,6 +135,7 @@ beforeEach(() => {
     closeRedis()
     // closeRedis 가 앞 테스트의 연결을 닫으며 남긴 기록을 비운다.
     mockDisconnected.length = 0
+    mockConnects.length = 0
 })
 afterAll(() => {
     for (const k of ENV_KEYS) delete process.env[k]
@@ -340,6 +355,65 @@ describe('metering redis wrapper', () => {
             process.env.METERING_REDIS_URL_STG = STG_URL
             expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
             expect(getCounters().cooldown_skip).toBeUndefined()
+        })
+    })
+
+    describe('warmUp: connect at startup so the first request does not wait for the connection', () => {
+        it('enabled: connects to every configured URL before any request; the first admit reuses it', async () => {
+            setEnv({ METERING_REDIS_URL_STG: STG_URL, METERING_REDIS_URL_PRD: PRD_URL })
+            warmUp()
+            expect(mockConnects).toEqual([STG_URL, PRD_URL])
+            expect(mockCommands).toHaveLength(0)
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(mockCtor).toHaveLength(2)
+            expect(mockConnects).toHaveLength(2)
+        })
+
+        it('the same URL for both environments connects once', () => {
+            setEnv({ METERING_REDIS_URL_STG: URL, METERING_REDIS_URL_PRD: URL })
+            warmUp()
+            expect(mockConnects).toEqual([URL])
+        })
+
+        it('disabled: no client, no connection', () => {
+            warmUp()
+            expect(mockCtor).toHaveLength(0)
+            expect(mockConnects).toHaveLength(0)
+        })
+
+        it('called twice: no second connection', () => {
+            setEnv()
+            warmUp()
+            warmUp()
+            expect(mockConnects).toHaveLength(1)
+        })
+
+        it('a connection still pending at startup is awaited by the first request instead of cooling down at once', async () => {
+            setEnv()
+            mockSlowConnectUrls.add(URL)
+            warmUp()
+            expect(await admit(admitArgs('m:stg'))).toBeNull()
+            expect(getCounters().admit_fail).toBe(1)
+            expect(mockConnects).toHaveLength(1)
+        })
+
+        it('a request arriving while the warmed socket is open but not ready yet (connect) waits for it instead of cooling down', async () => {
+            setEnv()
+            mockConnectStateUrls.add(URL)
+            warmUp()
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(getCounters().admit_fail).toBeUndefined()
+            expect(await admit(admitArgs('m:stg'))).toEqual({ code: 'ADMITTED', cap: 'c'.repeat(32) })
+            expect(getCounters().cooldown_skip).toBeUndefined()
+        })
+
+        it('after a retire, a new connection is opened during the cooldown', async () => {
+            setEnv()
+            mockHangUrls.add(URL)
+            expect(await admit(admitArgs('m:stg'))).toBeNull()
+            expect(mockDisconnected).toEqual([URL])
+            expect(mockCtor).toHaveLength(2)
+            expect(mockConnects).toHaveLength(2)
         })
     })
 
