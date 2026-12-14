@@ -69,6 +69,8 @@ import { checkPredictions, checkStorage, updatePredictionsUsageWithTimeout, upda
 import { buildAgentGraph } from './buildAgentGraph'
 import { getErrorMessage } from '../errors/utils'
 import { FLOWISE_METRIC_COUNTERS, FLOWISE_COUNTER_STATUS, IMetricsProvider } from '../Interface.Metrics'
+import { meteringJobField } from '../metering/requestContext'
+import { withMetering } from '../metering/withMetering'
 import { getWorkspaceSearchOptions } from '../enterprise/utils/ControllerServiceUtils'
 import { OMIT_QUEUE_JOB_DATA } from './constants'
 import { resilientWaitUntilFinished } from '../queue/waitUtils'
@@ -1098,7 +1100,8 @@ export const utilBuildChatflow = async (
             // Transport-only per-execution id (undefined when relay-scoping is off → legacy chatId
             // channel). Threaded to the worker via job data; the worker publishes on this channel and
             // registers its abort controller under it. Scalar → not omitted by OMIT_QUEUE_JOB_DATA.
-            relayExecutionId
+            relayExecutionId,
+            ...meteringJobField(req)
         }
 
         if (process.env.MODE === MODE.QUEUE) {
@@ -1130,7 +1133,7 @@ export const utilBuildChatflow = async (
             appServer.abortControllerPool.add(abortControllerId, signal, relayExecutionId ? chatScopeAbortId : undefined)
             executeData.signal = signal
 
-            const result = await executeFlow(executeData)
+            const result = await withMetering(executeData, () => executeFlow(executeData))
 
             appServer.abortControllerPool.remove(abortControllerId)
             await updatePredictionsUsageWithTimeout(orgId, subscriptionId, workspaceId, appServer.usageCacheManager, {

@@ -36,6 +36,7 @@ import { SSEStreamer } from './utils/SSEStreamer'
 import { Telemetry } from './utils/telemetry'
 import { getTrustProxy } from './utils/trustProxy'
 import { validateAPIKey } from './utils/validateKey'
+import { registerMeteringGate } from './metering/register'
 import { getCorsOptions, getIframeSecurityHeaders, sanitizeMiddleware, validateCorsConfig } from './utils/XSS'
 
 import type { NextFunction } from 'express'
@@ -344,6 +345,7 @@ export class App {
             }
         }
 
+        registerMeteringGate(this.app)
         this.app.use('/api/v1', flowiseApiV1Router)
 
         // ----------------------------------------

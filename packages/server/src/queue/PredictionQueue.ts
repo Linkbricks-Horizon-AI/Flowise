@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm'
 import { executeFlow } from '../utils/buildChatflow'
+import { withMetering } from '../metering/withMetering'
 import { IComponentNodes, IExecuteFlowParams } from '../Interface'
 import { Telemetry } from '../utils/telemetry'
 import { CachePool } from '../CachePool'
@@ -116,7 +117,7 @@ export class PredictionQueue extends BaseQueue {
         }
 
         try {
-            return await executeFlow(data)
+            return await withMetering(data, () => executeFlow(data))
         } finally {
             // Release the AbortController for this job on success, error, or abort. Without this the
             // long-lived worker accumulates one entry per completed job (abort() only fires on an
