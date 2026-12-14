@@ -3,7 +3,7 @@ import dns from 'dns/promises'
 import http from 'http'
 import https from 'https'
 import * as ipaddr from 'ipaddr.js'
-import fetch, { RequestInit, Response } from 'node-fetch'
+import fetch, { Headers, RequestInit, Response } from 'node-fetch'
 
 const DEFAULT_DENY_LIST = [
     '0.0.0.0',
@@ -205,7 +205,10 @@ export async function secureAxiosRequest(
             throw new Error('Too many redirects')
         }
 
-        currentUrl = new URL(location, currentUrl).toString()
+        const nextUrl = new URL(location, currentUrl).toString()
+        if (isCrossOrigin(currentUrl, nextUrl))
+            currentConfig = { ...currentConfig, headers: withoutAxiosMeterHeaders(currentConfig.headers) }
+        currentUrl = nextUrl
 
         // For redirects, we only need to preserve certain headers and change method if needed
         if (response.status === 301 || response.status === 302 || response.status === 303) {
@@ -267,7 +270,9 @@ export async function secureFetch(
         }
 
         // Resolve the redirect URL (handle relative URLs)
-        currentUrl = new URL(location, currentUrl).toString()
+        const nextUrl = new URL(location, currentUrl).toString()
+        if (isCrossOrigin(currentUrl, nextUrl)) currentInit = { ...currentInit, headers: withoutFetchMeterHeaders(currentInit.headers) }
+        currentUrl = nextUrl
 
         // Handle method changes for redirects according to HTTP specs
         if (response.status === 301 || response.status === 302 || response.status === 303) {
@@ -283,6 +288,47 @@ export async function secureFetch(
     }
 
     throw new Error('Too many redirects')
+}
+
+// 미터링 자식 헤더(x-meter-*: 비밀값 cap 포함)는 다른 origin 으로 가는 리다이렉트에 따라가지 않는다.
+const isMeterHeader = (name: string): boolean => /^x-meter-/i.test(name.trim())
+const isCrossOrigin = (from: string, to: string): boolean => new URL(from).origin !== new URL(to).origin
+// axios 가 보낼 때 최상위와 합치는 묶음(common·메서드별). 이 안의 x-meter-* 도 지운다.
+const AXIOS_HEADER_BUCKETS = new Set(['common', 'get', 'head', 'post', 'put', 'patch', 'delete', 'options', 'purge', 'link', 'unlink'])
+
+/** fetch: node-fetch 가 받는 모든 모양(객체·쌍 배열·Headers·iterable)을 Headers 로 정규화한 뒤 지운다. */
+function withoutFetchMeterHeaders(headers: RequestInit['headers']): RequestInit['headers'] {
+    if (!headers) return headers
+    const normalized = new Headers(headers)
+    const names: string[] = []
+    normalized.forEach((_, name) => names.push(name))
+    // 미터링 헤더가 없으면 원래 값을 그대로 둔다 — 미터링과 무관한 요청은 지금과 같다.
+    if (!names.some(isMeterHeader)) return headers
+    for (const name of names) if (isMeterHeader(name)) normalized.delete(name)
+    return normalized
+}
+
+/** axios: 최상위와 common·메서드별 묶음에서 지운다(axios 는 보낼 때 이름을 trim 하고 묶음을 펼친다). */
+function withoutAxiosMeterHeaders(headers: unknown): any {
+    // 미터링 헤더가 없으면 원래 값을 그대로 둔다 — 미터링과 무관한 요청은 지금과 같다(false·null 로 끈 헤더 포함).
+    if (!hasAxiosMeterHeader(headers)) return headers
+    const out: Record<string, unknown> = {}
+    // AxiosHeaders 도 값을 자기 속성으로 들고 있다. toJSON 은 false·null(헤더 끄기)을 버리므로 쓰지 않는다.
+    for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+        if (isMeterHeader(name)) continue
+        out[name] = isAxiosBucket(name, value) ? withoutAxiosMeterHeaders(value) : value
+    }
+    return out
+}
+
+const isAxiosBucket = (name: string, value: unknown): boolean =>
+    AXIOS_HEADER_BUCKETS.has(name.toLowerCase()) && value !== null && typeof value === 'object' && !Array.isArray(value)
+
+function hasAxiosMeterHeader(headers: unknown): boolean {
+    if (!headers || typeof headers !== 'object') return false
+    return Object.entries(headers as Record<string, unknown>).some(
+        ([name, value]) => isMeterHeader(name) || (isAxiosBucket(name, value) && hasAxiosMeterHeader(value))
+    )
 }
 
 type ResolvedTarget = {

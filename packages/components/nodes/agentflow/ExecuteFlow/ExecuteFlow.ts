@@ -194,9 +194,8 @@ class ExecuteFlow_Agentflow implements INode {
                 'flowise-tool': 'true'
             }
             if (chatflowApiKey) headers = { ...headers, Authorization: `Bearer ${chatflowApiKey}` }
-            headers = withChildHeaders(headers)
-
             const finalUrl = `${baseURL}/api/v1/prediction/${selectedFlowId}`
+            headers = withChildHeaders(headers, finalUrl)
             const requestConfig: AxiosRequestConfig = {
                 method: 'POST',
                 url: finalUrl,

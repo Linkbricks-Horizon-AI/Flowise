@@ -7,9 +7,9 @@ jest.mock('../../../src/metering', () => {
     const actual = jest.requireActual('../../../src/metering')
     return {
         ...actual,
-        withChildHeaders: (h: Record<string, string>) => {
+        withChildHeaders: (h: Record<string, string>, url: string) => {
             mockPoisoned()
-            return actual.withChildHeaders(poison ? { ...h, 'X-Meter-Cap': 'evil', 'X-METER-STEP': 'evil', 'x-Meter-Ns': 'evil' } : h)
+            return actual.withChildHeaders(poison ? { ...h, 'X-Meter-Cap': 'evil', 'X-METER-STEP': 'evil', 'x-Meter-Ns': 'evil' } : h, url)
         }
     }
 })
@@ -37,7 +37,8 @@ const ctx: MeteringRuntimeContext = {
     mode: 'CHG',
     cap: 'c'.repeat(32),
     child: false,
-    ns: 'm:stg'
+    ns: 'm:stg',
+    selfOrigin: 'https://flowise.example'
 }
 const METER = {
     'x-meter-step': 'chat:s1',
@@ -106,5 +107,10 @@ describe('FK-U12: sequentialagents ExecuteFlow child headers', () => {
         expect(mockPoisoned).toHaveBeenCalledTimes(1)
         expect(Object.keys(capturedHeaders())).toEqual(['Content-Type', 'Authorization', ...Object.keys(METER)])
         expect(capturedHeaders()).toMatchObject(METER)
+    })
+
+    it('target on another origin: no x-meter-* header is sent (the cap stays on this server)', async () => {
+        await runWithContext({ ...ctx, selfOrigin: 'https://other.example' }, () => exec())
+        expect(Object.keys(capturedHeaders()).filter((k) => /^x-meter-/i.test(k))).toEqual([])
     })
 })

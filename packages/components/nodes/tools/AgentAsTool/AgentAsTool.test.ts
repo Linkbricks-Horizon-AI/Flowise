@@ -23,7 +23,8 @@ const ctx: MeteringRuntimeContext = {
     mode: 'CHG',
     cap: 'c'.repeat(32),
     child: false,
-    ns: 'm:stg'
+    ns: 'm:stg',
+    selfOrigin: 'https://flowise.example'
 }
 const METER = {
     'x-meter-step': 'chat:s1',
@@ -70,5 +71,11 @@ describe('FK-U12: AgentAsTool child headers', () => {
         const headers = await runWithContext(ctx, () => tool._call({ input: 'q' }, undefined, {}).then(() => capturedOptions().headers))
         expect(Object.keys(headers).filter((k) => /^x-meter-/i.test(k))).toEqual(Object.keys(METER))
         expect(headers).toMatchObject(METER)
+    })
+
+    it('target on another origin: no x-meter-* header is sent (the cap stays on this server)', async () => {
+        const tool = await make()
+        await runWithContext({ ...ctx, selfOrigin: 'https://other.example' }, () => tool._call({ input: 'q' }, undefined, {}))
+        expect(Object.keys(capturedOptions().headers).filter((k) => /^x-meter-/i.test(k))).toEqual([])
     })
 })

@@ -343,14 +343,18 @@ class VoraChatflowTool extends StructuredTool {
         const streaming = Boolean(this.returnDirect && flowConfig.sseStreamer && flowConfig.chatId)
         const requestSignal = signal ?? flowConfig.signal
         if (requestSignal?.aborted) throw new Error('Vora Chatflow Tool call was aborted.')
-        const response = await secureFetch(`${settings.baseURL.replace(/\/+$/, '')}/api/v1/prediction/${settings.chatflowid}`, {
+        const url = `${settings.baseURL.replace(/\/+$/, '')}/api/v1/prediction/${settings.chatflowid}`
+        const response = await secureFetch(url, {
             method: 'POST',
-            headers: withChildHeaders({
-                'Content-Type': 'application/json',
-                'flowise-tool': 'true',
-                ...(streaming ? { 'flowise-tool-stream': 'true' } : {}),
-                ...settings.headers
-            }),
+            headers: withChildHeaders(
+                {
+                    'Content-Type': 'application/json',
+                    'flowise-tool': 'true',
+                    ...(streaming ? { 'flowise-tool-stream': 'true' } : {}),
+                    ...settings.headers
+                },
+                url
+            ),
             signal: requestSignal as RequestInit['signal'],
             body: JSON.stringify({
                 question: settings.input || arg.input,

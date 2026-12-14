@@ -24,7 +24,8 @@ const ctx: MeteringRuntimeContext = {
     mode: 'CHG',
     cap: 'c'.repeat(32),
     child: false,
-    ns: 'm:stg'
+    ns: 'm:stg',
+    selfOrigin: 'https://flowise.example'
 }
 const METER = {
     'x-meter-step': 'chat:s1',
@@ -78,5 +79,11 @@ describe('FK-U12: VoraChatflowTool child headers', () => {
         const headers = await runWithContext(ctx, () => call(tool))
         expect(Object.keys(headers).filter((k) => /^x-meter-/i.test(k))).toEqual(Object.keys(METER))
         expect(headers).toMatchObject(METER)
+    })
+
+    it('target on another origin: no x-meter-* header is sent (the cap stays on this server)', async () => {
+        const tool = await make()
+        const headers = await runWithContext({ ...ctx, selfOrigin: 'https://other.example' }, () => call(tool))
+        expect(Object.keys(headers).filter((k) => /^x-meter-/i.test(k))).toEqual([])
     })
 })

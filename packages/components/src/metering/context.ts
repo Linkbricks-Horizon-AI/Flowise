@@ -17,7 +17,18 @@ export interface MeteringJobContext {
     ns: string
 }
 
-export type MeteringRuntimeContext = MeteringJobContext & { nonce: string }
+/** `selfOrigin`: 이 실행을 받은 Flowise 서버의 origin. 자식 헤더(cap 포함)는 이 origin 으로 가는 요청에만 붙인다. job 데이터에는 싣지 않는다. */
+export type MeteringRuntimeContext = MeteringJobContext & { nonce: string; selfOrigin?: string }
+
+/** URL 의 origin. 틀린 URL 이면 undefined. */
+export function originOf(url: string | undefined): string | undefined {
+    if (!url) return undefined
+    try {
+        return new URL(url).origin
+    } catch {
+        return undefined
+    }
+}
 
 // 같은 프로세스에서 모듈이 두 번 적재돼도 ALS 가 하나이도록 globalThis 에 둔다. 처음 쓸 때 만든다(적재 시 부작용 없음).
 const ALS_KEY = Symbol.for('flowise.metering.als')
@@ -50,15 +61,18 @@ export function childHeaders(): Record<string, string> {
 const METER_HEADER_PREFIX = /^x-meter-/i
 
 /**
- * 자식 요청 헤더에 x-meter-* 4개를 맨 끝에 붙인다. 사용자가 넣은 `x-meter-*` 는 대소문자 변형까지 모두 지운다 —
+ * 자식 요청 헤더에 x-meter-* 4개를 맨 끝에 붙인다. 단 `targetUrl` 이 이 실행을 받은 서버와 같은 origin 일 때만이다. 사용자가 넣은 `x-meter-*` 는 대소문자 변형까지 모두 지운다 —
  * `X-Meter-Cap` 와 `x-meter-cap` 가 따로 남으면 전송 시 "evil, real" 로 합쳐질 수 있다.
  * 문맥이 없으면 입력 객체를 그대로(같은 참조) 돌려준다 — 기존 요청과 같은 바이트.
  */
-export function withChildHeaders<T extends Record<string, string>>(headers: T): Record<string, string> {
-    const meter = childHeaders()
-    if (Object.keys(meter).length === 0) return headers
-    const kept = Object.entries(headers).filter(([name]) => !METER_HEADER_PREFIX.test(name))
-    return { ...Object.fromEntries(kept), ...meter }
+export function withChildHeaders<T extends Record<string, string>>(headers: T, targetUrl: string): Record<string, string> {
+    const ctx = getContext()
+    if (!ctx) return headers
+    const kept = Object.fromEntries(Object.entries(headers).filter(([name]) => !METER_HEADER_PREFIX.test(name)))
+    // cap 은 비밀값이라 다른 서버로 보내지 않는다. 그 자식의 비용은 기록되지 않는다(fail-open).
+    const target = originOf(targetUrl)
+    if (!ctx.selfOrigin || target !== ctx.selfOrigin) return kept
+    return { ...kept, ...childHeaders() }
 }
 
 export const generateCap = () => randomBytes(16).toString('hex')

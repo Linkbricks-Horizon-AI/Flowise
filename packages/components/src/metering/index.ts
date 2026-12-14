@@ -5,6 +5,7 @@ export {
     generateCap,
     generateNonce,
     getContext,
+    originOf,
     runWithContext,
     type MeteringJobContext,
     type MeteringRuntimeContext

@@ -228,12 +228,16 @@ class ExecuteFlow_SeqAgents implements INode {
                 }
             }
 
+            const apiURL = `${baseURL}/api/v1/prediction/${selectedFlowId}`
             const callOptions = {
                 method: 'POST',
-                headers: withChildHeaders({
-                    'Content-Type': 'application/json',
-                    ...headers
-                }),
+                headers: withChildHeaders(
+                    {
+                        'Content-Type': 'application/json',
+                        ...headers
+                    },
+                    apiURL
+                ),
                 body: JSON.stringify(body)
             }
 
@@ -241,7 +245,7 @@ class ExecuteFlow_SeqAgents implements INode {
             const additionalSandbox: ICommonObject = {
                 $callOptions: callOptions,
                 $callBody: body,
-                $apiURL: `${baseURL}/api/v1/prediction/${selectedFlowId}`
+                $apiURL: apiURL
             }
 
             const sandbox = createCodeExecutionSandbox(flowInput, variables, flow, additionalSandbox)

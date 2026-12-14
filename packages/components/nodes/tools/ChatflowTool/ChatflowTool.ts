@@ -342,13 +342,17 @@ class ChatflowTool extends StructuredTool {
             }
         }
 
+        const apiURL = `${this.baseURL}/api/v1/prediction/${this.chatflowid}`
         const options = {
             method: 'POST',
-            headers: withChildHeaders({
-                'Content-Type': 'application/json',
-                'flowise-tool': 'true',
-                ...this.headers
-            }),
+            headers: withChildHeaders(
+                {
+                    'Content-Type': 'application/json',
+                    'flowise-tool': 'true',
+                    ...this.headers
+                },
+                apiURL
+            ),
             body: JSON.stringify(body)
         }
 
@@ -374,7 +378,7 @@ try {
         const additionalSandbox: ICommonObject = {
             $callOptions: options,
             $callBody: body,
-            $apiURL: `${this.baseURL}/api/v1/prediction/${this.chatflowid}`
+            $apiURL: apiURL
         }
 
         const sandbox = createCodeExecutionSandbox('', [], {}, additionalSandbox)

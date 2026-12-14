@@ -71,6 +71,29 @@ describe('설정이 꺼져 있으면(Z9) metering 칸이 있어도 그대로 실
 })
 
 describe('문맥 있음', () => {
+    it('selfOrigin: 이 요청을 받은 baseURL 의 origin 을 문맥에 넣는다(자식 cap 을 이 서버로만 보내는 기준)', async () => {
+        let seen: string | undefined
+        await withMetering({ metering: base, baseURL: 'https://flowise.example:8443/path' } as any, async () => {
+            seen = mockMetering.getContext().selfOrigin
+        })
+        expect(seen).toBe('https://flowise.example:8443')
+    })
+
+    it('selfOrigin: baseURL 이 없거나 틀리면 비워 둔다(자식 cap 을 어디에도 보내지 않는다)', async () => {
+        const seen: unknown[] = []
+        for (const baseURL of [undefined, 'not a url'])
+            await withMetering({ metering: base, baseURL } as any, async () => {
+                seen.push(mockMetering.getContext().selfOrigin)
+            })
+        expect(seen).toEqual([undefined, undefined])
+    })
+
+    it('selfOrigin 은 job 데이터(metering 칸)에 쓰지 않는다', async () => {
+        const data = { metering: { ...base }, baseURL: 'https://flowise.example' }
+        await withMetering(data as any, async () => undefined)
+        expect(data.metering).toEqual(base)
+    })
+
     it('최상위: 실행마다 새 12 hex nonce', async () => {
         const nonces: string[] = []
         for (let i = 0; i < 2; i++)
