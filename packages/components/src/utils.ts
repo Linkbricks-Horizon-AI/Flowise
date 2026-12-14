@@ -1021,7 +1021,8 @@ export const prepareSandboxVars = (variables: IVariable[]) => {
 
             // read from .env file
             if (item.type === 'runtime') {
-                value = process.env[item.name] ?? ''
+                // METERING_* (metering Redis URL etc.) must never reach flow authors
+                value = item.name.toUpperCase().startsWith('METERING_') ? '' : process.env[item.name] ?? ''
             }
 
             Object.defineProperty(vars, item.name, {

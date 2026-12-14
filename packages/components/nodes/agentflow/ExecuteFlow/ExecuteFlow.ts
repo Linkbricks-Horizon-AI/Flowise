@@ -11,6 +11,7 @@ import { AxiosRequestConfig } from 'axios'
 import { secureAxiosRequest } from '../../../src/httpSecurity'
 import { getCredentialData, getCredentialParam, processTemplateVariables, parseJsonBody } from '../../../src/utils'
 import { isValidURL } from '../../../src/validator'
+import { withChildHeaders } from '../../../src/metering'
 import { DataSource } from 'typeorm'
 import { BaseMessageLike } from '@langchain/core/messages'
 import { updateFlowState } from '../utils'
@@ -193,8 +194,8 @@ class ExecuteFlow_Agentflow implements INode {
                 'flowise-tool': 'true'
             }
             if (chatflowApiKey) headers = { ...headers, Authorization: `Bearer ${chatflowApiKey}` }
-
             const finalUrl = `${baseURL}/api/v1/prediction/${selectedFlowId}`
+            headers = withChildHeaders(headers, finalUrl)
             const requestConfig: AxiosRequestConfig = {
                 method: 'POST',
                 url: finalUrl,
@@ -293,7 +294,8 @@ class ExecuteFlow_Agentflow implements INode {
 
             return returnOutput
         } catch (error) {
-            console.error('ExecuteFlow Error:', error)
+            // 요청 config(x-meter-cap·x-meter-sig 등)가 실린 Axios 에러 객체를 통째로 찍지 않는다.
+            console.error('ExecuteFlow Error:', error?.name, error?.code ?? '', error?.response?.status ?? '', error?.message)
 
             // Format error response
             const errorResponse: any = {

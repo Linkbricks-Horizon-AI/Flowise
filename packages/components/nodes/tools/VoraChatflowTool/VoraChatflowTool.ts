@@ -9,6 +9,7 @@ import { ICommonObject, IDatabaseEntity, INode, INodeData, INodeOptionsValue, IN
 import { getCredentialData, getCredentialParam, parseWithTypeConversion } from '../../../src/utils'
 import { secureFetch } from '../../../src/httpSecurity'
 import { markTransparentTool } from '../../../src/transparentTool'
+import { withChildHeaders } from '../../../src/metering'
 import { childOverrideConfig, ParentToolVariables, readChildPrediction } from './childPrediction'
 import { isValidUUID, isValidURL } from '../../../src/validator'
 import { v4 as uuidv4 } from 'uuid'
@@ -342,14 +343,18 @@ class VoraChatflowTool extends StructuredTool {
         const streaming = Boolean(this.returnDirect && flowConfig.sseStreamer && flowConfig.chatId)
         const requestSignal = signal ?? flowConfig.signal
         if (requestSignal?.aborted) throw new Error('Vora Chatflow Tool call was aborted.')
-        const response = await secureFetch(`${settings.baseURL.replace(/\/+$/, '')}/api/v1/prediction/${settings.chatflowid}`, {
+        const url = `${settings.baseURL.replace(/\/+$/, '')}/api/v1/prediction/${settings.chatflowid}`
+        const response = await secureFetch(url, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'flowise-tool': 'true',
-                ...(streaming ? { 'flowise-tool-stream': 'true' } : {}),
-                ...settings.headers
-            },
+            headers: withChildHeaders(
+                {
+                    'Content-Type': 'application/json',
+                    'flowise-tool': 'true',
+                    ...(streaming ? { 'flowise-tool-stream': 'true' } : {}),
+                    ...settings.headers
+                },
+                url
+            ),
             signal: requestSignal as RequestInit['signal'],
             body: JSON.stringify({
                 question: settings.input || arg.input,

@@ -9,6 +9,7 @@ import {
     INodeParams,
     IServerSideEventStreamer
 } from 'flowise-components'
+import type { metering } from 'flowise-components'
 import { DataSource } from 'typeorm'
 import { CachePool } from './CachePool'
 import { Telemetry } from './utils/telemetry'
@@ -468,6 +469,7 @@ export interface IExecuteFlowParams extends IPredictionQueueAppServer {
     subscriptionId: string
     productId: string
     baseURL: string
+    metering?: metering.MeteringJobContext
     isInternal: boolean
     isEvaluation?: boolean
     evaluationRunId?: string

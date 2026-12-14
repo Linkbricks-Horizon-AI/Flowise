@@ -1,0 +1,30 @@
+{
+    "scenario": {
+        "user": "golden-user",
+        "date": "2026-12-14",
+        "balG": 3,
+        "fx": "1380.5",
+        "cap": "0123456789abcdef0123456789abcdef",
+        "calls": [
+            { "callId": "call-1", "attempt": "att1.nonce0000001", "costNano": "19992" },
+            { "callId": "call-2", "attempt": "att1.nonce0000001", "costNano": "8" }
+        ]
+    },
+    "hold": {
+        "u": "golden-user",
+        "d": "2026-12-14",
+        "g": "3",
+        "cl": "vora",
+        "f": "CHAT",
+        "mode": "CHG",
+        "fx": "1380.5",
+        "m": "1000",
+        "cap": "0123456789abcdef0123456789abcdef",
+        "nokey": "0",
+        "k:call-1": "1",
+        "c:att1.nonce0000001": "20000",
+        "n:att1": "nonce0000001",
+        "k:call-2": "1"
+    },
+    "expected": { "attempt": "att1", "attemptCostNano": 20000 }
+}

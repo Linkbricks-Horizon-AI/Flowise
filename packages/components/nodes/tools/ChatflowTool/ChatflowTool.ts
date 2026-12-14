@@ -13,6 +13,7 @@ import {
 } from '../../../src/utils'
 import { isValidUUID, isValidURL } from '../../../src/validator'
 import { v4 as uuidv4 } from 'uuid'
+import { withChildHeaders } from '../../../src/metering'
 
 class ChatflowTool_Tools implements INode {
     label: string
@@ -341,13 +342,17 @@ class ChatflowTool extends StructuredTool {
             }
         }
 
+        const apiURL = `${this.baseURL}/api/v1/prediction/${this.chatflowid}`
         const options = {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'flowise-tool': 'true',
-                ...this.headers
-            },
+            headers: withChildHeaders(
+                {
+                    'Content-Type': 'application/json',
+                    'flowise-tool': 'true',
+                    ...this.headers
+                },
+                apiURL
+            ),
             body: JSON.stringify(body)
         }
 
@@ -373,7 +378,7 @@ try {
         const additionalSandbox: ICommonObject = {
             $callOptions: options,
             $callBody: body,
-            $apiURL: `${this.baseURL}/api/v1/prediction/${this.chatflowid}`
+            $apiURL: apiURL
         }
 
         const sandbox = createCodeExecutionSandbox('', [], {}, additionalSandbox)

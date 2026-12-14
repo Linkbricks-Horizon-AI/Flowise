@@ -13,6 +13,7 @@ import {
 } from '../../../src/Interface'
 import { AIMessage, BaseMessage, HumanMessage } from '@langchain/core/messages'
 import { v4 as uuidv4 } from 'uuid'
+import { withChildHeaders } from '../../../src/metering'
 
 class ExecuteFlow_SeqAgents implements INode {
     label: string
@@ -227,12 +228,16 @@ class ExecuteFlow_SeqAgents implements INode {
                 }
             }
 
+            const apiURL = `${baseURL}/api/v1/prediction/${selectedFlowId}`
             const callOptions = {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...headers
-                },
+                headers: withChildHeaders(
+                    {
+                        'Content-Type': 'application/json',
+                        ...headers
+                    },
+                    apiURL
+                ),
                 body: JSON.stringify(body)
             }
 
@@ -240,7 +245,7 @@ class ExecuteFlow_SeqAgents implements INode {
             const additionalSandbox: ICommonObject = {
                 $callOptions: callOptions,
                 $callBody: body,
-                $apiURL: `${baseURL}/api/v1/prediction/${selectedFlowId}`
+                $apiURL: apiURL
             }
 
             const sandbox = createCodeExecutionSandbox(flowInput, variables, flow, additionalSandbox)

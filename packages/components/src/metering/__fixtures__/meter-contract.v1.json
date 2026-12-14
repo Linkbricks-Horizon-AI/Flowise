@@ -1,0 +1,123 @@
+{
+    "version": 1,
+    "ns": "m",
+    "envNs": {
+        "format": "{ns}:{env}",
+        "envPattern": "^[a-z]{2,8}$",
+        "headerField": "k"
+    },
+    "dateFormats": {
+        "headerAndArgv": "YYYY-MM-DD",
+        "keyPiece": "YYYYMMDD"
+    },
+    "keys": {
+        "bal": "{ns}:bal:{userId}:{YYYYMMDD}",
+        "hold": "{ns}:hold:{stepId}",
+        "win": "{ns}:win:{stepId}",
+        "settled": "{ns}:settled:{stepId}",
+        "holds": "{ns}:holds",
+        "bufSettle": "{ns}:buf:settle",
+        "bufCall": "{ns}:buf:call",
+        "bufEnd": "{ns}:buf:end",
+        "flushSettle": "{ns}:flush:settle:{ts}:{rand}",
+        "dead": "{ns}:dead",
+        "metrics": "{ns}:metrics:{YYYYMMDDHH}",
+        "unflushed": "{ns}:unflushed:{YYYYMMDD}",
+        "flushLock": "{ns}:flushlock:{ts}:{rand}",
+        "deadTotal": "{ns}:dead:total",
+        "welcome": "{ns}:welcome:{userId}"
+    },
+    "fields": {
+        "bal": ["r", "g", "lim", "pend", "ps"],
+        "hold": ["u", "d", "g", "cl", "f", "mode", "fx", "m", "cap", "nokey"],
+        "holdPatterns": ["c:{attempt}", "k:{callId}", "n:{attempt}"]
+    },
+    "codes": {
+        "ensure": ["CREATED", "EXISTS", "REAPPLIED"],
+        "reset": ["MARKED", "NOKEY", "APPLIED", "OLDER", "CLEARED"],
+        "resetPhases": ["MARK", "APPLY", "CLEAR"],
+        "settle": ["OK", "DUP", "NOHOLD", "REJECTED", "BADHOLD", "ABANDONED", "NOKEY", "OVERRANGE", "BADSTATE"],
+        "admit": ["PASS", "ADMITTED", "BLOCKED", "NOKEY"],
+        "call": ["OK", "DUP", "ORPHAN"],
+        "ledgerStatuses": ["COMPLETED", "COMPANY_ERROR", "USER_STOPPED", "RETRY_EXEMPT", "SHADOW"],
+        "flushAck": ["OK", "LOST_LEASE", "MISMATCH", "BADSTATE"]
+    },
+    "argvOrder": {
+        "ensure": {
+            "keys": ["bal", "unflushed"],
+            "argv": ["rDb", "g", "lim", "ttlSec", "field"]
+        },
+        "reset": {
+            "keys": ["bal"],
+            "argv": ["phase", "r", "g", "lim"]
+        },
+        "settle": {
+            "keys": ["hold", "win", "bal", "settled", "holds", "bufSettle", "metrics", "unflushed"],
+            "argv": [
+                "step",
+                "u",
+                "d",
+                "today",
+                "status",
+                "toolMultPermille",
+                "multSource",
+                "multSourceKey",
+                "winnerAttempt",
+                "dry",
+                "conv",
+                "msg",
+                "segment",
+                "reason",
+                "savedSlotsCsv",
+                "finalizeNokey"
+            ]
+        },
+        "admit": {
+            "keys": ["hold", "bal", "holds"],
+            "argv": ["step", "u", "d", "client", "metered", "mode", "fx", "m", "f", "cap", "retry", "holdTtl"]
+        },
+        "call": {
+            "keys": ["hold", "bufCall", "metrics"],
+            "argv": ["step", "attempt", "callId", "costNano", "status", "model", "tokens", "ts"]
+        }
+    },
+    "header": {
+        "name": "x-vora-meter",
+        "fields": ["v", "u", "s", "a", "d", "f", "p", "fx", "m", "r", "k"]
+    },
+    "metrics": [
+        "nocost",
+        "nokey",
+        "nokey_paid",
+        "orphan",
+        "dup",
+        "hold_expired",
+        "settle_dup",
+        "settle_reject",
+        "reset_retry",
+        "buf_drop",
+        "settle_fail",
+        "settle_badhold",
+        "settle_nohold",
+        "settle_abandoned",
+        "settle_overrange",
+        "settle_badstate",
+        "nonce_missing",
+        "flush_defer",
+        "flush_dead",
+        "ack_counter_expired",
+        "flush_bad_envelope",
+        "user_gone",
+        "tool_unknown",
+        "end_foreign"
+    ],
+    "luaSha256": {
+        "ensure": "c1138b744cfe382a608511fe4b23bf6e68a20f8d2d426e48663ea703e8702c23",
+        "reset": "3f2b22b1ef0e07dbc14eb825f6a5509800d8f4dabcef5e127e3bfc656ff6ae06",
+        "settle": "f17bed3452b973df067e6437e25f847dc386d16e23604f3be8ccdc536f6ce5e0",
+        "flushLease": "2d963e699e9b10d723e89d5db966bbbf4ca84f403a757ad88e6410a3bc7df3db",
+        "flushRelease": "15c85e0726bb418d7f43e46264a80bbfadf4a2f73549c6cf85cee972b4ee515d",
+        "flushAck": "0db004b43e8057fca98ce753f5ce7f4efca629a60ec9d1f13fa8eb288c3b44ca"
+    },
+    "voraInternalKeys": ["flushSettle", "flushLock", "dead", "deadTotal", "welcome"]
+}
