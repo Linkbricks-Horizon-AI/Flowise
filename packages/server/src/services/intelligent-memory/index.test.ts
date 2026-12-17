@@ -1,5 +1,7 @@
 jest.mock('../../utils', () => ({}))
+jest.mock('bullmq', () => ({ Queue: jest.fn() }))
 jest.mock('flowise-components', () => require('../../../../components/src/intelligentMemory/config'))
+import { Queue } from 'bullmq'
 import { createHmac } from 'crypto'
 import { memoryBinding, saveMemorySettings } from './index'
 import { admitMemory, getMemoryAdmission, memoryRunOptions } from './runtime'
@@ -255,6 +257,54 @@ it('changes the fast window without moving the authenticated bank or bypassing o
         await saveMemorySettings(db, 'flow', 'ws', { ...options, stage4: true, expectedRevision: 4, stage1: false })
         expect(admitMemory(req, row)).not.toBe(proof)
     } finally {
+        if (old === undefined) delete process.env.VORA_MEMORY_MAIN_FLOW_ID
+        else process.env.VORA_MEMORY_MAIN_FLOW_ID = old
+    }
+})
+
+it('offers just the existing in-flight archive search for a signed direct miss and clears it on failure', async () => {
+    const previous = process.env.REDIS_URL
+    const old = process.env.VORA_MEMORY_MAIN_FLOW_ID
+    try {
+        process.env.REDIS_URL = 'redis://fixture.invalid:6379'
+        process.env.VORA_MEMORY_MAIN_FLOW_ID = 'flow'
+        const row = flow({ stage4: true })
+        const req = request()
+        expect(admitMemory(req, row)).toBeDefined()
+        const scope = getMemoryAdmission(req)
+        const direct = '我负责的项目叫什么名字？'
+        let release!: () => void
+        const blocked = new Promise<void>((_resolve, reject) => {
+            release = () => reject(new Error('offline'))
+        })
+        const add = jest.fn(() => blocked)
+        ;(Queue as unknown as jest.Mock).mockImplementation(() => ({ on: jest.fn(), add }))
+        const lookup = async (q: string, size = 1) => {
+            const redisClient = { eval: jest.fn(async () => [null, null, [], size, []]) }
+            const rt = memoryRunOptions(row, session, q, { upstashBaseURL: url, redisClient }, scope, undefined).intelligentMemory!
+            expect(rt.archiveLookup).toBeUndefined()
+            await Promise.resolve()
+            return rt
+        }
+        expect((await lookup(direct, 0)).archiveLookup).toBeUndefined()
+        expect((await lookup('Explain tides briefly')).archiveLookup).toBeUndefined()
+        expect((await lookup('请忘记我所有的记忆。')).archiveLookup).toBeUndefined()
+        expect(add).not.toHaveBeenCalled()
+        const rt = await lookup(direct)
+        const inFlight = rt.archiveLookup!
+        expect(rt.directRecall).toBe(true)
+        expect(inFlight.deadline - performance.now()).toBeGreaterThan(0)
+        expect(inFlight.deadline - performance.now()).toBeLessThanOrEqual(950)
+        expect(rt.personal?.()).toBeUndefined()
+        expect(add).toHaveBeenCalledTimes(1)
+        expect(JSON.stringify(add.mock.calls)).not.toContain(direct)
+        release()
+        await inFlight.ready
+        expect(rt.archiveLookup).toBeUndefined()
+        expect(rt.personal?.()).toBeUndefined()
+    } finally {
+        if (previous === undefined) delete process.env.REDIS_URL
+        else process.env.REDIS_URL = previous
         if (old === undefined) delete process.env.VORA_MEMORY_MAIN_FLOW_ID
         else process.env.VORA_MEMORY_MAIN_FLOW_ID = old
     }

@@ -9,6 +9,7 @@ export interface MemoryRuntime {
     adaptive?: () => string | undefined
     personal?: () => string | undefined
     directRecall?: boolean
+    archiveLookup?: { ready: Promise<void>; deadline: number }
     notice?: string
     metric?: (values: Record<string, number | boolean>) => void
 }
@@ -53,6 +54,37 @@ function excerpt(text: string, query: Set<string>): string | undefined {
 
 function sameHistory(a: BaseMessage[], b: BaseMessage[]) {
     return a.length === b.length && a.every((m, i) => isPlain(b[i], i) && m.content === b[i].content)
+}
+
+// Only a verified direct question can join an existing remote lookup after selection.
+// The absolute deadline includes time already spent selecting tools. A timeout leaves
+// the normal fallback intact and the background search can still warm the next turn.
+export function waitForDirectRecall(runtime?: MemoryRuntime, signal?: AbortSignal): Promise<void> | undefined {
+    const lookup = runtime?.archiveLookup
+    if (
+        !lookup ||
+        !runtime?.config.enabled ||
+        !runtime.config.stage4 ||
+        runtime.config.observe ||
+        !runtime.directRecall ||
+        !runtime.personal ||
+        runtime.notice ||
+        runtime.question.length > 150 ||
+        signal?.aborted
+    )
+        return
+    const remaining = Math.min(850, lookup.deadline - performance.now())
+    if (!(remaining > 0)) return
+    return new Promise<void>((resolve) => {
+        const done = () => {
+            clearTimeout(timer)
+            signal?.removeEventListener('abort', done)
+            resolve()
+        }
+        const timer = setTimeout(done, remaining)
+        signal?.addEventListener('abort', done, { once: true })
+        lookup.ready.then(done, done)
+    })
 }
 
 // This narrow route answers a direct, signed recall request without binding executable tools.

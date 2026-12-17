@@ -186,7 +186,8 @@ export function memoryRunOptions(
                             validBefore = now + 5000
                         }
                         if (!hint && !runtime.notice && Number(value[3]) > facts.length + preview.length && flow.id) {
-                            void searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question, limit)
+                            const started = performance.now()
+                            const ready = searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question, limit)
                                 .then((result) => {
                                     if (result) {
                                         hint = result
@@ -196,6 +197,14 @@ export function memoryRunOptions(
                                 .catch(() => {
                                     lookupFailed = true
                                 })
+                            // Expose only the in-flight work, never a fact, to the post-selection fallback.
+                            // No ordinary question, empty directory, hot hit or edit waits on this path.
+                            if (runtime.directRecall) {
+                                runtime.archiveLookup = { ready, deadline: started + 950 }
+                                void ready.then(() => {
+                                    delete runtime.archiveLookup
+                                })
+                            }
                         }
                         value = value[0]
                     }
@@ -217,7 +226,7 @@ export function memoryRunOptions(
     }
 }
 
-// Search only on authenticated cache misses. This promise is never awaited by the agent or tool selector.
+// Start concurrently on authenticated cache misses. The tool selector never waits for this search.
 let archiveQueue: Queue | undefined
 let searching = 0
 async function searchArchive(
@@ -278,7 +287,9 @@ async function searchArchive(
             }
         )
         const queue = await archiveQueue.client
-        for (const delay of [180, 120, 180, 280, 460, 600]) {
+        // Only direct recall polls more closely around the first remote round trip.
+        const delays = topic ? [160, 160, 150, 130, 100, 80, 100, 380, 540] : [180, 120, 180, 280, 460, 600]
+        for (const delay of delays) {
             await new Promise((done) => setTimeout(done, delay))
             if (Date.now() >= until) return
             const payload = await queue.get(prefix + ':recall:' + signature)

@@ -1,5 +1,5 @@
 import { currentTurnTools } from '../../../src/intelligentMemory/legacyTools'
-import { createMemoryProjection, privateAnswerOnly } from '../../../src/intelligentMemory/projection'
+import { createMemoryProjection, privateAnswerOnly, waitForDirectRecall } from '../../../src/intelligentMemory/projection'
 import { flatten } from 'lodash'
 import { BaseMessage } from '@langchain/core/messages'
 import { ChatPromptValue } from '@langchain/core/prompt_values'
@@ -425,7 +425,12 @@ const prepareAgent = async (
                     }
                 }
                 const afterTool = !!values.decisionSteps?.length
-                const privateOnly = !!project && runtime.didFallback && !afterTool && privateAnswerOnly(options.intelligentMemory)
+                const fallbackMemory = project && runtime.didFallback && !afterTool ? options.intelligentMemory : undefined
+                if (fallbackMemory?.archiveLookup) {
+                    const waiting = waitForDirectRecall(fallbackMemory, config?.signal)
+                    if (waiting) await waiting
+                }
+                const privateOnly = privateAnswerOnly(fallbackMemory)
                 const allowTools = visibleTools.length > 0 && !privateOnly
                 const activeProject = allowTools || afterTool ? toolSafeProject : project
                 const bound = allowTools ? model.bindTools!(visibleTools) : model

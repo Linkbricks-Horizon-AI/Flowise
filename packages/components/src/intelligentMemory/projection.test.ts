@@ -1,5 +1,5 @@
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages'
-import { privateAnswerOnly, createMemoryProjection, MemoryRuntime } from './projection'
+import { waitForDirectRecall, privateAnswerOnly, createMemoryProjection, MemoryRuntime } from './projection'
 import { readIntelligentMemory } from './config'
 
 const question = 'Explain coastal wetlands'
@@ -175,4 +175,72 @@ it('isolates plain personal answers from mixed actions and tool requests', () =>
         expect(privateAnswerOnly({ ...opts, question })).toBe(false)
     }
     expect(privateAnswerOnly({ ...opts, question: '내 가장 친한 친구 이름은?', personal: () => undefined })).toBe(false)
+})
+
+describe('joining remote evidence on a direct question', () => {
+    const pending = (): MemoryRuntime => ({
+        ...runtime,
+        question: '我负责的项目叫什么名字？',
+        personal: () => undefined,
+        directRecall: true,
+        config: { ...config, stage4: true },
+        archiveLookup: { ready: new Promise<void>(() => undefined), deadline: performance.now() + 950 }
+    })
+    afterEach(() => {
+        jest.useRealTimers()
+    })
+
+    it('does not create a timer for hot, disabled, unrelated, overlong, expired or cancelled requests', () => {
+        jest.useFakeTimers()
+        const base = pending()
+        const abort = new AbortController()
+        abort.abort()
+        expect(waitForDirectRecall(base, abort.signal)).toBeUndefined()
+        for (const change of [{ enabled: false }, { observe: true }, { stage4: false }]) {
+            expect(waitForDirectRecall({ ...base, config: { ...base.config, ...change } })).toBeUndefined()
+        }
+        for (const change of [
+            { directRecall: false },
+            { personal: undefined },
+            { question: 'x'.repeat(151) },
+            { notice: 'forget' },
+            { archiveLookup: undefined },
+            { archiveLookup: { ...base.archiveLookup!, deadline: performance.now() } }
+        ]) {
+            expect(waitForDirectRecall({ ...base, ...change })).toBeUndefined()
+        }
+        expect(jest.getTimerCount()).toBe(0)
+    })
+
+    it.each([0, 760])('charges elapsed selection time against the deadline (%i ms elapsed)', async (elapsed) => {
+        jest.useFakeTimers()
+        const opts = pending()
+        jest.advanceTimersByTime(elapsed)
+        let finished = false
+        const joined = waitForDirectRecall(opts)!.then(() => (finished = true))
+        jest.advanceTimersByTime(Math.min(850, 950 - elapsed) - 1)
+        await Promise.resolve()
+        expect(finished).toBe(false)
+        jest.advanceTimersByTime(1)
+        await joined
+        expect(finished).toBe(true)
+        expect(privateAnswerOnly(opts)).toBe(false)
+        expect(jest.getTimerCount()).toBe(0)
+    })
+
+    it('settles immediately on abort, failure or completion without orphaned timers', async () => {
+        jest.useFakeTimers()
+        const abort = new AbortController()
+        const opts = pending()
+        const joined = waitForDirectRecall(opts, abort.signal)
+        expect(jest.getTimerCount()).toBe(1)
+        abort.abort()
+        await joined
+        expect(jest.getTimerCount()).toBe(0)
+        for (const failed of [true, false]) {
+            opts.archiveLookup!.ready = failed ? Promise.reject(new Error('offline')) : Promise.resolve()
+            await waitForDirectRecall(opts)
+            expect(jest.getTimerCount()).toBe(0)
+        }
+    })
 })

@@ -174,6 +174,59 @@ describe('Decision Tools preserves actual ToolAgent execution contracts', () => 
         global.fetch = originalFetch
     })
 
+    it.each(['fallback', 'selected', 'off', 'empty', 'wrong-session', 'after-tool', 'stream', 'timeout'])(
+        'joins a delayed private answer only on the first eligible fallback (%s)',
+        async (mode) => {
+            const streaming = mode === 'stream' || mode === 'timeout'
+            const f = fixture({ streaming })
+            if (mode !== 'off') enable(f)
+            const question = '我负责的项目叫什么名字？'
+            const fact = 'private evidence: 北辰'
+            const request = jest.fn().mockResolvedValue(mode === 'selected' ? decisionReply([1, 0, 0]) : { ok: false })
+            global.fetch = request
+            let available = false
+            let lookups = 0
+            const ready = {
+                then(resolve: () => void) {
+                    expect(request).toHaveBeenCalled()
+                    lookups++
+                    if (mode === 'timeout') return
+                    available = mode !== 'empty'
+                    resolve()
+                }
+            }
+            const memory = {
+                sessionId: mode === 'wrong-session' ? 'elsewhere' : 'session-1',
+                question,
+                config: { enabled: true, stage4: true, recentTurns: 2, minTokens: 512 },
+                personal: () => (available ? fact : undefined),
+                directRecall: true,
+                archiveLookup: { ready, deadline: performance.now() + 30000 }
+            }
+            if (mode === 'after-tool') {
+                memory.directRecall = false
+                f.searchCall.mockImplementationOnce(async () => {
+                    memory.directRecall = true
+                    return 'done'
+                })
+            }
+            f.model.responses = mode === 'after-tool' ? [toolCall([SEARCH]), new AIMessage(FINAL)] : [new AIMessage(FINAL)]
+            const node = new ToolAgent({ sessionId: 'session-1' })
+            await node.run(f.data, question, { ...f.options, intelligentMemory: memory })
+            await awaitAllCallbacks()
+            const privateReply = mode === 'fallback' || mode === 'stream'
+            expect(lookups).toBe(privateReply || mode === 'empty' || mode === 'timeout' ? 1 : 0)
+            if (streaming) expect(f.text()).toBe(FINAL)
+            expect(JSON.stringify(f.model.receivedMessages).includes(fact)).toBe(privateReply)
+            expect(JSON.stringify(request.mock.calls)).not.toContain(fact)
+            expect(JSON.stringify(f.memory.addChatMessages.mock.calls)).not.toContain(fact)
+            expect(JSON.stringify(f.searchCall.mock.calls)).not.toContain(fact)
+            if (privateReply) expect(f.model.bindTools).toHaveBeenCalledTimes(1)
+            if (mode === 'empty' || mode === 'timeout') expect(f.model.bindTools.mock.calls.length).toBeGreaterThan(1)
+            if (mode === 'after-tool') expect(f.searchCall).toHaveBeenCalledTimes(1)
+        }
+    )
+
     it.each(['off', 'selected', 'fallback'])('binds legacy memory only for an explicit current user command (%s)', async (mode) => {
         const f = fixture({ streaming: false })
         const manual = new DynamicTool({
