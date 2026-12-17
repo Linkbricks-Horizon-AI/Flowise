@@ -1,5 +1,14 @@
 import { factInput, grounded, type Fact } from './factPolicy'
-import { personalEdit, updateBank, type VectorChange, vectorTask, authenticateRecord, revisionMember } from './knowledge'
+import {
+    drainRetired,
+    memberKey,
+    personalEdit,
+    updateBank,
+    type VectorChange,
+    vectorTask,
+    authenticateRecord,
+    revisionMember
+} from './knowledge'
 import { Queue } from 'bullmq'
 import { createHmac, randomUUID } from 'crypto'
 import type { Request, Response } from 'express'
@@ -85,6 +94,7 @@ type Policy = {
     secret: string
 }
 type Task = {
+    member?: string
     registry?: string
     outbox?: string
     mode?: 'facts'
@@ -217,6 +227,7 @@ export async function complete(
         const registry = 'im:v4:registry:' + mac(secret, ['eraser-v1', owner, flow.workspaceId, flow.id, binding])
         const task: Task = {
             registry,
+            member: memberKey(secret, owner),
             outbox: outboxKey(secret, flow.id),
             scope,
             revision,
@@ -248,6 +259,15 @@ export async function complete(
             const ok = await locked(async () => {
                 if (edit.forget === '*') {
                     const prior = await store('ZRANGEBYSCORE', registry, Date.now(), '+inf')
+                    const member = task.member!
+                    const durable = await store('ZRANGE', member, 0, -1)
+                    for (const item of durable) {
+                        const [s, r] = JSON.parse(item)
+                        if (!hex.test(s) || !Number.isSafeInteger(r) || r <= 0 || item !== revisionMember(secret, member, s, r))
+                            return false
+                        const entry = revisionMember(secret, registry, s, r)
+                        if (!prior.includes(entry)) prior.push(entry)
+                    }
                     for (const rawVersion of prior) {
                         const [oldScope, oldRevision] = JSON.parse(rawVersion)
                         if (
@@ -441,6 +461,11 @@ export async function purgeTask(p: Pick<Policy, 'flow' | 'secret' | 'store'>, ke
         if (op?.op !== 'remove' || !matches(tag, authenticateRecord(p.secret, outbox, op))) return skip
         await p.store('ZREM', outbox, ack)
         return { status: 'committed' }
+    }
+    try {
+        await drainRetired(p.store, p.secret, outbox)
+    } catch {
+        logger.warn('[AdaptiveMemory] membership cleanup retry')
     }
     const rows: string[] = await p.store(
         'EVAL',

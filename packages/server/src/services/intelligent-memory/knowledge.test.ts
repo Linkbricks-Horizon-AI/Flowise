@@ -1,4 +1,14 @@
-import { consolidateFacts, openFacts, personalEdit, recallFacts, updateBank } from './knowledge'
+import {
+    bankKey,
+    resolveArchive,
+    vectorTask,
+    type VectorChange,
+    consolidateFacts,
+    openFacts,
+    personalEdit,
+    recallFacts,
+    updateBank
+} from './knowledge'
 import { factInput, grounded } from './factPolicy'
 const now = Date.now()
 const src = (n: number) => ({ event: 'fixture' + n, session: 'room' + n, at: now + n, expiresAt: now + n + 100000, fingerprint: 'f' + n })
@@ -65,7 +75,7 @@ it('rejects secrets, quotes, commands, guesses and invented answers', () => {
     expect(grounded(q, item)).toBe(true)
     expect(grounded(q, { ...item, value: '거짓말' })).toBe(false)
 })
-it('protects the payload at rest and binds it to its owner and revision', async () => {
+it('stores readable signed facts bound to owner and revision', async () => {
     let blob = ''
     const store = jest.fn(async (...args: any[]) => {
         if (args[2] === 1) return ['', []]
@@ -74,7 +84,7 @@ it('protects the payload at rest and binds it to its owner and revision', async 
     })
     const t = { scope: 'owner', revision: 1, source: src(0), position: 1, session: 'id' }
     expect(await updateBank(store, 'secret', t, 'turn', personalEdit('내 절친은 가람이야')!)).toBe(true)
-    expect(blob).not.toContain('가람')
+    expect(blob).toContain('가람')
     expect(openFacts([blob], 'secret', 'im:v4:knowledge:owner:1')[0].value).toBe('가람')
     for (const key of ['im:v4:knowledge:someone:1', 'im:v4:knowledge:owner:2']) expect(openFacts([blob], 'secret', key)).toEqual([])
     expect(openFacts([blob.slice(0, -6) + 'AA'], 'secret', 'im:v4:knowledge:owner:1')).toEqual([])
@@ -162,4 +172,47 @@ it('distinguishes document edits and tool requests from requests to forget perso
     const rows = consolidateFacts([], { facts: personalEdit('내 절친은 민수야')!.facts }, src(0), now)
     expect(recallFacts(rows, 'Email my best friend the summary', now)).toBeUndefined()
     expect(recallFacts(rows, '내 절친한테 메일 발송해줘', now)).toBeUndefined()
+})
+
+it('keeps the signed, owner-bound Vector fact readable after Redis expiry and rejects removed or edited versions', async () => {
+    const secret = 'fixture'
+    const spec = {
+        scope: 'b'.repeat(64),
+        revision: 5,
+        session: 'session',
+        position: 1,
+        source: src(-5000),
+        member: 'member-key',
+        outbox: 'test-outbox'
+    }
+    const base = bankKey(spec.scope, spec.revision)
+    const fields = new Map<string, string>()
+    let state: [string, string[]] = ['', []]
+    let op: VectorChange | undefined
+    const store = async (...args: any[]) => {
+        if (args[0] === 'HMGET') return args.slice(2).map((k) => fields.get(k))
+        if (args[2] === 1) return state
+        const values = args.slice(3 + args[2])
+        state = [values[5], JSON.parse(values[4]).map((r: any) => r.data)]
+        for (const [k, v] of JSON.parse(values[17])) fields.set(k, v)
+        return 1
+    }
+    const question = '내 절친은 가람이야 기억해'
+    await updateBank(store, secret, spec, 'raw', personalEdit(question)!, undefined, (o) => {
+        op = o
+    })
+    expect(op?.op).toBe('index')
+    const claim = await vectorTask(store, secret, spec.revision, op!)
+    if (!('archive' in claim)) throw Error('missing archive')
+    expect(claim.archive).toContain('가람')
+    expect(claim.archive).not.toContain('기억해')
+    expect(JSON.stringify(Array.from(fields))).not.toContain('가람')
+    state = ['', []]
+    const later = now + 200000
+    const actual = await resolveArchive(store, secret, base, [claim.archive], later)
+    expect(recallFacts(actual, '내 절친 이름은?', later)).toContain('가람')
+    expect(await resolveArchive(store, secret, base + 'other', [claim.archive], later)).toEqual([])
+    expect(await resolveArchive(store, secret, base, [claim.archive!.replace('가람', '다름')], later)).toEqual([])
+    fields.clear()
+    expect(await resolveArchive(store, secret, base, [claim.archive], later)).toEqual([])
 })

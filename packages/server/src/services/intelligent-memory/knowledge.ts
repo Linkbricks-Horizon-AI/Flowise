@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'crypto'
+import { createDecipheriv, createHmac, randomBytes } from 'crypto'
 import { hybridRank, indexObservation, reflect, terms } from './hybrid'
 import type { Source } from './adaptive'
 import { Fact, grounded, safeField, safeStatement } from './factPolicy'
@@ -332,15 +332,19 @@ const keyFor = (secret: string, key: string) =>
         .update('knowledge-v1/' + key)
         .digest()
 function seal(row: Observation, secret: string, base: string) {
-    const iv = randomBytes(12)
-    const cipher = createCipheriv('aes-256-gcm', keyFor(secret, base), iv)
-    return Buffer.concat([iv, cipher.update(JSON.stringify(row)), cipher.final(), cipher.getAuthTag()]).toString('base64')
+    return JSON.stringify([row, authenticateRecord(secret, base + ':hot', row)])
 }
 export function openFacts(blobs: unknown, secret: string, base: string): Observation[] {
     if (!Array.isArray(blobs)) return []
     return blobs.slice(0, maxRows).flatMap((raw) => {
+        if (Array.isArray(raw)) raw = JSON.stringify(raw)
         if (typeof raw !== 'string' || raw.length > 5200) return []
         try {
+            if (raw.startsWith('[')) {
+                const [row, tag] = JSON.parse(raw)
+                return tag === authenticateRecord(secret, base + ':hot', row) ? [row] : []
+            }
+            // Legacy signed-in users keep read access until the previous AES-GCM entry expires.
             const data = Buffer.from(raw, 'base64')
             const decipher = createDecipheriv('aes-256-gcm', keyFor(secret, base), data.subarray(0, 12))
             decipher.setAuthTag(data.subarray(-16))
@@ -367,6 +371,7 @@ end
 `
 const updateLua = `
 local base=KEYS[1]
+if ARGV[15]~='' and redis.call('EXISTS',ARGV[15]..':closed')==1 then return -1 end
 if (redis.call('GET',base..':version') or '')~=ARGV[1] then return 0 end
 if redis.call('LINDEX',KEYS[2],-tonumber(ARGV[2]))~=ARGV[3] then return -1 end
 if #KEYS==4 and (redis.call('GET',KEYS[3])~=ARGV[4] or not redis.call('GET',KEYS[4])) then return -1 end
@@ -409,6 +414,11 @@ if ARGV[13]~='' then
  local top=redis.call('ZREVRANGE',ARGV[13],0,0,'WITHSCORES')
  if #top>1 then redis.call('PEXPIREAT',ARGV[13],top[2]) end
 end
+if ARGV[15]~='' then
+ for _,field in ipairs(cjson.decode(ARGV[17])) do redis.call('HDEL',base..':directory',field) end
+ for _,pair in ipairs(cjson.decode(ARGV[18])) do redis.call('HSET',base..':directory',pair[1],pair[2]) end
+ if redis.call('HLEN',base..':directory')>0 then redis.call('ZADD',ARGV[15],0,ARGV[16]) else redis.call('ZREM',ARGV[15],ARGV[16]) end
+end
 redis.call('PEXPIREAT',base,untilAt)
 redis.call('SET',base..':version',ARGV[6],'PXAT',untilAt)
 if #KEYS==4 then redis.call('DEL',KEYS[3],KEYS[4]) end
@@ -416,7 +426,16 @@ return 1`
 export async function updateBank(
     store: Store,
     secret: string,
-    t: { scope: string; revision: number; session: string; position: number; source: Source; registry?: string; outbox?: string },
+    t: {
+        scope: string
+        revision: number
+        session: string
+        position: number
+        source: Source
+        registry?: string
+        outbox?: string
+        member?: string
+    },
     raw: string,
     change: Change,
     job?: { lock: string; ref: string; lease: string },
@@ -487,9 +506,31 @@ export async function updateBank(
             for (const type of ['data', 'view', 'lock']) keys.push('im:v4:' + type + ':' + t.scope + ':' + t.revision)
             keys.push('im:v1:pref:' + t.scope)
         }
-        const removals: VectorChange[] = rows
-            .filter((row) => row.vectorId && !updated.some((o) => o.vectorId === row.vectorId))
-            .map((row) => ({ op: 'remove', scope: t.scope, revision: t.revision, id: row.vectorId!, until: row.until }))
+        const fresh = updated.filter((row) => row.vectorId && !rows.some((prev) => prev.vectorId === row.vectorId))
+        const additions = t.member ? fresh.map((row) => entryFor(secret, base, row)) : []
+        const old = t.member ? await directory(store, secret, base, change.forget ? undefined : additions.map((e) => e.slot)) : []
+        if (!change.forget && old.some((e) => e.at >= source.at)) return false
+        const erased = change.forget
+        const wanted = erased && authenticateRecord(secret, base, ['erase', canonical(erased)])
+        const sameSubject = new Set(old.filter((e) => wanted && e.at <= source.at && e.tags.includes(wanted)).map((e) => e.value))
+        const dropped = old.filter(
+            (e) => e.at <= source.at && (!erased || erased === '*' || e.tags.includes(wanted!) || sameSubject.has(e.subject))
+        )
+        if (dropped.length) matched = true
+        const removed = new Map<string, number>()
+        for (const e of dropped) removed.set(e.id, e.until)
+        for (const row of rows) {
+            if (!row.vectorId || updated.some((o) => o.vectorId === row.vectorId)) continue
+            // Eviction from the 48-row working set is not a user request to forget.
+            if (change.forget || fresh.some((o) => slot(row) === slot(o))) removed.set(row.vectorId, row.until)
+        }
+        const removals: VectorChange[] = Array.from(removed, ([id, until]) => ({
+            op: 'remove',
+            scope: t.scope,
+            revision: t.revision,
+            id,
+            until
+        }))
         const receipts = removals.map((op) => JSON.stringify([op, authenticateRecord(secret, t.outbox || '', op)]))
         const member = revisionMember(secret, t.registry || '', t.scope, t.revision)
         const result = await store(
@@ -510,10 +551,14 @@ export async function updateBank(
             JSON.stringify(receipts),
             Date.now() + 90000,
             t.registry || '',
-            member
+            member,
+            t.member || '',
+            revisionMember(secret, t.member || '', t.scope, t.revision),
+            JSON.stringify(dropped.map((e) => e.slot)),
+            JSON.stringify(additions.map((e) => [e.slot, serializeEntry(secret, base, e)]))
         )
         if (result === 1 && publish) {
-            for (const op of removals) publish(op)
+            for (const op of removals.slice(0, 48)) publish(op)
             for (const row of updated)
                 if (row.vectorId && !rows.some((o) => o.vectorId === row.vectorId))
                     publish({ op: 'index', scope: t.scope, revision: t.revision, id: row.vectorId, until: row.until })
@@ -546,19 +591,29 @@ export async function vectorTask(store: Store, secret: string, revision: number,
     const rows = openFacts(blobs, secret, base)
     const now = Date.now()
     const row = rows.find((r) => r.vectorId === job.id && r.until === job.until && r.until > now)
-    if (!row?.vector || !version) return skipVector
-    if (neighbors === undefined) {
-        const counts = new Map<number, number>()
-        for (const word of [row.kind, ...terms([row.subject, row.label, row.value, row.cause, ...(row.aliases || [])].join(' '))]) {
-            const i =
-                createHmac('sha256', secret)
-                    .update(base + '/' + word)
-                    .digest()
-                    .readUInt32BE() & 0x7fffffff
-            counts.set(i, (counts.get(i) || 0) + 1)
+    if (!row?.vector || !version) {
+        // After upsert distinguish a removed slot from expiry or capacity eviction.
+        // The opaque field is issued by this broker, never accepted from a chat.
+        const field = (job as VectorChange & { field?: string }).field
+        if (neighbors !== undefined && field && digestPattern.test(field)) {
+            const [active] = await directory(store, secret, base, [field])
+            if (active?.id !== job.id) return { status: 'removed' }
         }
-        const indices = Array.from(counts.keys()).sort((a, b) => a - b)
-        return { status: 'ready', vector: row.vector, sparseVector: { indices, values: indices.map((i) => counts.get(i)) } }
+        return skipVector
+    }
+    if (neighbors === undefined) {
+        const sparseVector = sparseTerms(secret, base, [
+            row.kind,
+            ...terms([row.subject, row.label, row.value, row.cause, ...(row.aliases || [])].join(' '))
+        ])
+        const [current] = await directory(store, secret, base, [topic(secret, base, row)])
+        return {
+            status: 'ready',
+            field: current?.id === job.id ? current.slot : undefined,
+            archive: current?.id === job.id ? archiveFact(secret, base, row) : undefined,
+            vector: row.vector,
+            sparseVector
+        }
     }
     if (!Array.isArray(neighbors) || neighbors.length > 5) return skipVector
     const live = new Set(rows.filter((r) => r !== row && r.until > now).map((r) => r.vectorId))
@@ -595,4 +650,175 @@ export function authenticateRecord(secret: string, key: string, value: unknown) 
 }
 export function revisionMember(secret: string, registry: string, scope: string, revision: number) {
     return JSON.stringify([scope, revision, authenticateRecord(secret, registry, [scope, revision])])
+}
+
+// The directory retains only keyed identifiers needed to reject old versions and erase archived records.
+// The original utterance and the hot observations still expire independently.
+type Entry = { slot: string; id: string; at: number; until: number; tags: string[]; subject: string; value: string }
+const digestPattern = /^[a-f0-9]{64}$/
+const topic = (secret: string, base: string, o: Observation) => authenticateRecord(secret, base, ['topic', slot(o)])
+function entryFor(secret: string, base: string, row: Observation): Entry {
+    const token = (s: string) => authenticateRecord(secret, base, ['erase', canonical(s)])
+    return {
+        slot: topic(secret, base, row),
+        id: row.vectorId!,
+        at: row.at,
+        until: row.until,
+        tags: Array.from(new Set(targets(row).map(token))),
+        subject: row.subject === 'self' ? '' : token(row.subject),
+        value: token(row.value)
+    }
+}
+function serializeEntry(secret: string, base: string, entry: Entry) {
+    return JSON.stringify([entry, authenticateRecord(secret, base + ':directory', entry)])
+}
+function parseEntry(secret: string, base: string, raw: string): Entry {
+    const [entry, tag] = JSON.parse(raw)
+    if (!digestPattern.test(entry?.id) || !digestPattern.test(entry.slot) || tag !== authenticateRecord(secret, base + ':directory', entry))
+        throw Error('directory')
+    return entry
+}
+async function directory(store: Store, secret: string, base: string, fields?: string[]) {
+    const entries: Entry[] = []
+    const key = base + ':directory'
+    if (fields) {
+        if (!fields.length) return entries
+        const values = await store('HMGET', key, ...fields)
+        for (const [i, raw] of values.entries()) {
+            if (!raw) continue
+            const e = parseEntry(secret, base, typeof raw === 'string' ? raw : JSON.stringify(raw))
+            if (e.slot !== fields[i]) throw Error('directory')
+            entries.push(e)
+        }
+        return entries
+    }
+    let cursor = '0'
+    do {
+        const page = await store('HSCAN', key, cursor, 'COUNT', 128)
+        cursor = String(page[0])
+        for (let i = 0; i < page[1].length; i += 2) {
+            const e = parseEntry(secret, base, page[1][i + 1])
+            if (e.slot !== page[1][i]) throw Error('directory')
+            entries.push(e)
+        }
+    } while (cursor !== '0')
+    return entries
+}
+
+export const memberKey = (secret: string, owner: string) => 'im:v5:member:' + authenticateMember(secret, ['member-v1', owner])
+const authenticateMember = (secret: string, fields: string[]) => createHmac('sha256', secret).update(JSON.stringify(fields)).digest('hex')
+export const retirementKey = (secret: string) => 'im:v5:retire:' + authenticateMember(secret, ['retire-v1'])
+
+// Retire a bounded batch even when recall is disabled. A receipt and its deletion are moved atomically.
+// The worker's authenticated retry path is shared with explicit erasure.
+export async function drainRetired(store: Store, secret: string, outbox: string) {
+    const queue = retirementKey(secret)
+    const [ticket] = await store(
+        'EVAL',
+        `
+ local t=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',ARGV[1],'LIMIT',0,1)
+ if #t>0 then redis.call('ZADD',KEYS[1],tonumber(ARGV[1])+90000,t[1]) end
+ return t`,
+        1,
+        queue,
+        Date.now()
+    )
+    if (!ticket) return
+    const [member, auth] = JSON.parse(ticket)
+    if (!/^im:v5:member:[a-f0-9]{64}$/.test(member) || auth !== authenticateMember(secret, ['close-v1', member])) throw Error('retirement')
+    const [record] = await store('ZRANGE', member, 0, 0)
+    if (!record) {
+        await store('ZREM', queue, ticket)
+        return
+    }
+    const [scope, revision] = JSON.parse(record)
+    if (
+        !digestPattern.test(scope) ||
+        !Number.isSafeInteger(revision) ||
+        revision <= 0 ||
+        record !== revisionMember(secret, member, scope, revision)
+    )
+        throw Error('membership')
+    const base = bankKey(scope, revision)
+    const raw: string[] = await store('HRANDFIELD', base + ':directory', 64, 'WITHVALUES').then((pairs: string[]) =>
+        pairs.filter((_, i) => i % 2 === 1)
+    )
+    const batch = raw.slice(0, 64).map((item) => {
+        const e = parseEntry(secret, base, item)
+        const op: VectorChange = { op: 'remove', scope, revision, id: e.id, until: e.until }
+        return [e.slot, item, JSON.stringify([op, authenticateRecord(secret, outbox, op)])]
+    })
+    await store(
+        'EVAL',
+        `
+    if not redis.call('ZSCORE',KEYS[1],ARGV[1]) or not redis.call('ZSCORE',KEYS[2],ARGV[2]) then return 0 end
+    redis.call('SET',KEYS[2]..':closed','1','EX',86400)
+    local base=KEYS[3]
+    for _,row in ipairs(cjson.decode(ARGV[3])) do
+        if redis.call('HGET',base..':directory',row[1])==row[2] then
+            -- Keep the receipt past any in-flight claim (20s), even if the worker crashes after upsert.
+            redis.call('ZADD',KEYS[4],ARGV[4],row[3])
+            redis.call('HDEL',base..':directory',row[1])
+        end
+    end
+    for _,id in ipairs(redis.call('ZRANGE',base,0,47)) do
+        if #id==64 and string.match(id,'^%x+$') then redis.call('DEL',base..':'..id) end
+    end
+    redis.call('DEL',base,base..':version',KEYS[5],KEYS[6],KEYS[7],KEYS[8])
+    if redis.call('HLEN',base..':directory')==0 then redis.call('ZREM',KEYS[2],ARGV[2]) end
+    if redis.call('ZCARD',KEYS[2])==0 then redis.call('ZREM',KEYS[1],ARGV[1]) end
+    return 1`,
+        8,
+        queue,
+        member,
+        base,
+        outbox,
+        'im:v1:pref:' + scope,
+        ...['data', 'view', 'lock'].map((k) => 'im:v4:' + k + ':' + scope + ':' + revision),
+        ticket,
+        record,
+        JSON.stringify(batch),
+        Date.now() + 90000
+    )
+}
+
+// Only the exact approved facts are sent to Vector. Omit the surrounding sentence, chat id and proof ids.
+function archiveFact(secret: string, base: string, row: Observation) {
+    const { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank } = row
+    const fact = { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank }
+    return JSON.stringify([fact, authenticateRecord(secret, base + ':archive', fact)])
+}
+export async function resolveArchive(store: Store, secret: string, base: string, items: unknown[], now: number): Promise<Observation[]> {
+    const candidates: Observation[] = []
+    for (const raw of items.slice(0, 12)) {
+        try {
+            if (typeof raw !== 'string' || raw.length > 2050) continue
+            const [fact, tag] = JSON.parse(raw)
+            if (!digestPattern.test(fact.vectorId) || tag !== authenticateRecord(secret, base + ':archive', fact) || fact.at > now) continue
+            candidates.push(indexObservation({ ...fact, until: now + 5000, proofs: [] }))
+        } catch {
+            /* never trust malformed search results */
+        }
+    }
+    const entries = await directory(
+        store,
+        secret,
+        base,
+        candidates.map((row) => topic(secret, base, row))
+    )
+    return candidates.filter((row) => entries.some((e) => e.id === row.vectorId && e.slot === topic(secret, base, row)))
+}
+
+export function sparseTerms(secret: string, base: string, words: string[]) {
+    const counts = new Map<number, number>()
+    for (const word of words) {
+        const i =
+            createHmac('sha256', secret)
+                .update(base + '/' + word)
+                .digest()
+                .readUInt32BE() & 0x7fffffff
+        counts.set(i, (counts.get(i) || 0) + 1)
+    }
+    const indices = Array.from(counts.keys()).sort((a, b) => a - b)
+    return { indices, values: indices.map((i) => counts.get(i)!) }
 }

@@ -1,5 +1,8 @@
-import { bankKey, openFacts, readBankLua, recallFacts, personalEdit } from './knowledge'
-import { createHmac, timingSafeEqual } from 'crypto'
+import { Queue } from 'bullmq'
+import { safeStatement } from './factPolicy'
+import { embedding, terms } from './hybrid'
+import { resolveArchive, sparseTerms, bankKey, openFacts, readBankLua, recallFacts, personalEdit } from './knowledge'
+import { randomBytes, createHmac, timingSafeEqual } from 'crypto'
 import { MemoryRuntime, readIntelligentMemory } from 'flowise-components'
 import type { IChatFlow, IncomingInput } from '../../Interface'
 import { readAdaptive } from './adaptive'
@@ -76,8 +79,11 @@ if not entry or #entry>2048 or redis.sha1hex(entry)~=r.digest then return nil en
 return record
 `
 const READ_BOTH =
-    readBankLua + 'local function style()\n' + READ_STYLE + '\nend\nreturn {style() or false, redis.call("GET",KEYS[2]),readBank(KEYS[3])}'
-const READ_ADAPTIVE = readBankLua + 'return {false,redis.call("GET",KEYS[2]),readBank(KEYS[3])}'
+    readBankLua +
+    'local function style()\n' +
+    READ_STYLE +
+    '\nend\nreturn {style() or false, redis.call("GET",KEYS[2]),readBank(KEYS[3]),redis.call("HLEN",KEYS[3]..":directory")}'
+const READ_ADAPTIVE = readBankLua + 'return {false,redis.call("GET",KEYS[2]),readBank(KEYS[3]),redis.call("HLEN",KEYS[3]..":directory")}'
 export function memoryRunOptions(
     flow: IChatFlow,
     sessionId: string,
@@ -141,6 +147,18 @@ export function memoryRunOptions(
                             hint = recallFacts(facts, question, now)
                             validBefore = Math.min(...facts.filter((o) => o.until > now).map((o) => o.until))
                         }
+                        if (!hint && !runtime.notice && Number(value[3]) > facts.length && flow.id) {
+                            void searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question)
+                                .then((result) => {
+                                    if (result) {
+                                        hint = result
+                                        validBefore = Date.now() + 3000
+                                    }
+                                })
+                                .catch(() => {
+                                    lookupFailed = true
+                                })
+                        }
                         value = value[0]
                     }
                     if (!c.stage3) return
@@ -158,5 +176,74 @@ export function memoryRunOptions(
         return { intelligentMemory: runtime }
     } catch {
         return {}
+    }
+}
+
+// Search only on authenticated cache misses. This promise is never awaited by the agent or tool selector.
+let archiveQueue: Queue | undefined
+let searching = 0
+async function searchArchive(client: any, secret: string, flowId: string, scope: string, revision: number, base: string, question: string) {
+    if (
+        searching >= 24 ||
+        !process.env.REDIS_URL ||
+        !safeStatement(question.replace(/[?？]/g, ' ')) ||
+        !/(?:내|나의|저의|제 |우리|친구|절친|기억|평소|성향|좋아|취미|업무|담당|직업|프로젝트|\b(?:my|me|our)\b)/i.test(question)
+    )
+        return
+    searching++
+    try {
+        const prefix = 'vora-memory-production'
+        const until = Date.now() + 2400
+        const nonce = randomBytes(32).toString('hex')
+        const vector = embedding(question).toString('base64')
+        const sparseVector = sparseTerms(secret, base, terms(question))
+        if (!sparseVector.indices.length) return
+        const key = mac(secret, ['worker-v4', flowId])
+        const signature = mac(key, ['recall-v1', prefix, scope, revision, until, nonce, vector, sparseVector.indices, sparseVector.values])
+        if (!archiveQueue) {
+            const url = new URL(process.env.REDIS_URL)
+            if (!['redis:', 'rediss:'].includes(url.protocol)) return
+            archiveQueue = new Queue('memory-vectors-v1', {
+                prefix,
+                connection: {
+                    host: url.hostname,
+                    port: Number(url.port || 6379),
+                    username: decodeURIComponent(url.username) || undefined,
+                    password: decodeURIComponent(url.password) || undefined,
+                    db: Number(url.pathname.slice(1) || 0),
+                    tls: url.protocol === 'rediss:' ? {} : undefined,
+                    maxRetriesPerRequest: 1,
+                    connectTimeout: 1500
+                }
+            })
+            archiveQueue.on('error', () => undefined)
+        }
+        await archiveQueue.add(
+            'recall-v1',
+            { signature, scope, revision, until, nonce, vector, sparseVector },
+            {
+                jobId: signature,
+                attempts: 1,
+                removeOnComplete: true,
+                removeOnFail: true
+            }
+        )
+        const queue = await archiveQueue.client
+        for (const delay of [180, 120, 180, 280, 460, 600]) {
+            await new Promise((done) => setTimeout(done, delay))
+            if (Date.now() >= until) return
+            const payload = await queue.get(prefix + ':recall:' + signature)
+            if (!payload) continue
+            if (payload.length > 34000) return
+            const results = JSON.parse(payload)
+            if (!Array.isArray(results) || !results.length) return
+            const store = async (_command: string | number, k: string | number, ...fields: (string | number)[]) =>
+                client.eval("return redis.call('HMGET',KEYS[1],unpack(ARGV))", [k], fields)
+            const rows = await resolveArchive(store, secret, base, results, Date.now())
+            if (Date.now() < until) return recallFacts(rows, question, Date.now())
+            return
+        }
+    } finally {
+        searching--
     }
 }
