@@ -56,9 +56,16 @@ local record=redis.call('GET',KEYS[1])
 if not record or #record>512 then return nil end
 local r=cjson.decode(record)
 if not r.source or type(r.source)~='string' or #r.source~=36 or r.source==ARGV[1] or not string.match(r.source,'^[%x%-]+$') then return nil end
-if redis.call('GET','im:v1:source:'..r.source)~=r.signature then return nil end
-if type(r.position)~='number' or r.position<1 or r.position>4096 or redis.call('LLEN',r.source)>8192 then return nil end
-local entry=redis.call('LINDEX',r.source,-r.position)
+if type(r.signature)~='string' or #r.signature~=64 or not string.match(r.signature,'^%x+$') then return nil end
+local receipt=redis.call('GET','im:v1:source:'..r.source)
+local source=r.source
+if receipt=='retained:'..r.signature then
+  source='im:v1:retained:'..r.signature
+elseif receipt~=r.signature then
+  return nil
+end
+if type(r.position)~='number' or r.position<1 or r.position>4096 or redis.call('LLEN',source)>8192 then return nil end
+local entry=redis.call('LINDEX',source,-r.position)
 if not entry or #entry>2048 or redis.sha1hex(entry)~=r.digest then return nil end
 return record
 `
