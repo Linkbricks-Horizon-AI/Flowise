@@ -58,8 +58,12 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
     let selected: BaseMessage[] | undefined
     let bypass = false
     return (raw: BaseMessage[]): BaseMessage[] => {
-        if (bypass || raw.length > 96) return raw
         try {
+            const skip = (guard: number) => {
+                runtime.metric?.({ guard })
+                return raw
+            }
+            if (bypass || raw.length > 96) return skip(1)
             const { config: c, question } = runtime
             if (
                 !c.enabled ||
@@ -70,7 +74,7 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
                 raw.length < 2 ||
                 raw[0]._getType() !== 'system'
             )
-                return raw
+                return skip(2)
             const end = raw.findIndex(
                 (m, i) => i > 0 && ((m._getType() !== 'human' && m._getType() !== 'ai') || (m as AIMessage).tool_calls?.length)
             )
@@ -82,7 +86,7 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
                 raw[boundary]._getType() !== 'human' ||
                 raw[boundary].content !== question
             )
-                return raw
+                return skip(3)
             const history = raw.slice(1, boundary)
             if (previous) {
                 if (!sameHistory(previous, history)) bypass = true
@@ -92,10 +96,10 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
             const start = performance.now()
             let size = 0
             for (const [i, m] of history.entries()) {
-                if (!isPlain(m, i)) return raw
+                if (!isPlain(m, i)) return skip(4)
                 size += (m.content as string).length
                 if (size > 196608 || /Attached Files|data:image|<iframe|<tool|tool_calls|FILE-STORAGE::/i.test(m.content as string))
-                    return raw
+                    return skip(4)
             }
             const candidate: BaseMessage[] = []
             const words = new Set(
@@ -108,7 +112,7 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
             let repeats = 0
             let summaries = 0
             for (let i = 0; i < history.length; i += 2) {
-                if (performance.now() - start > 3) return raw
+                if (performance.now() - start > 3) return skip(5)
                 const [user, answer] = [history[i], history[i + 1]]
                 const prompt = user.content as string
                 const reply = answer.content as string
@@ -127,18 +131,20 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
                 if (shorter) summaries++
                 candidate.push(user, shorter ? new AIMessage(shorter) : answer)
             }
+            const useHints = (c.stage3 || c.stage4) && !c.observe
+            const styleBlocked =
+                !!useHints &&
+                (explicitStyle.test(question) || history.some((m, i) => i % 2 === 0 && explicitStyle.test(m.content as string)))
             const preference =
-                (c.stage3 || c.stage4) &&
-                !c.observe &&
-                !explicitStyle.test(question) &&
-                !history.some((m, i) => i % 2 === 0 && explicitStyle.test(m.content as string))
+                useHints && !styleBlocked
                     ? (c.stage3 ? runtime.preference?.() : undefined) || (c.stage4 ? runtime.adaptive?.() : undefined)
                     : undefined
             if (preference) candidate.push(new AIMessage(preference))
             const delta = size - candidate.reduce((n, m) => n + (m.content as string).length, 0)
-            if (performance.now() - start > 3) return raw
+            if (performance.now() - start > 3) return skip(5)
             runtime.metric?.({
                 observe: c.observe,
+                styleBlocked,
                 repeats,
                 summaries,
                 preference: !!preference,

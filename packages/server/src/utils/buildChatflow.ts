@@ -768,6 +768,10 @@ export const executeFlow = async ({
         const finalQuestion = uploadedFilesContent ? `${uploadedFilesContent}\n\n${incomingInput.question}` : incomingInput.question
 
         /*** Prepare run params ***/
+        // Signed, opted-in predictions only. Do not log the user, session, question, hint or tool names.
+        const traceMemory = !!memoryScope && process.env.VORA_MEMORY_TRACE === 'true'
+        let projectionMetric: Record<string, number | boolean> | undefined
+        let decisionFallback = false
         const runParams = {
             ...(!isTool &&
                 !isInternal &&
@@ -782,9 +786,11 @@ export const executeFlow = async ({
                 endingNodeData.name === 'toolAgent' &&
                 sessionId === chatId &&
                 memoryRunOptions(chatflow, sessionId, finalQuestion, endingNodeData.inputs?.memory, memoryScope, (metric) => {
-                    logger.debug('[IntelligentMemory] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
+                    if (traceMemory) projectionMetric ??= metric
+                    else logger.debug('[IntelligentMemory] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
                 })),
             ...decisionToolsRunOptions(appDataSource, chatflow, incomingInput, signal, (metric) => {
+                if (traceMemory && metric.fallback) decisionFallback = true
                 logger.debug('[DecisionTools] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
             }),
             orgId,
@@ -809,6 +815,23 @@ export const executeFlow = async ({
 
         /*** Run the ending node ***/
         let result = await endingNodeInstance.run(endingNodeData, finalQuestion, runParams)
+        if (traceMemory) {
+            try {
+                const runtime = runParams.intelligentMemory
+                const diagnostics = {
+                    workflowId: chatflowid,
+                    projected: !!projectionMetric && !projectionMetric.guard,
+                    runtime: !!runtime,
+                    sessionMatches: sessionId === chatId,
+                    connected: !!endingNodeData.inputs?.memory?.upstashBaseURL,
+                    decisionFallback,
+                    ...projectionMetric
+                }
+                logger.info('[IntelligentMemory] ' + JSON.stringify(diagnostics))
+            } catch {
+                // Diagnostics must never fail a completed prediction.
+            }
+        }
 
         result = typeof result === 'string' ? { text: result } : result
 

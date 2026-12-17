@@ -129,3 +129,16 @@ it('applies adaptive memory independently after selection, explicit preferences 
     expect(projected(false, false)).toBe(input)
     expect(projected(false, true, true)).toBe(input)
 })
+
+it('traces only numeric guards and flags, keeping protected turns unchanged', () => {
+    const metric = jest.fn()
+    const cfg = { ...config, stage1: false, stage3: true }
+    for (const q of ['이전 내용을 알려줘', '간결하게 설명해 줘']) {
+        const messages = [new SystemMessage('system'), new HumanMessage(q)]
+        const project = createMemoryProjection({ ...runtime, config: cfg, question: q, preference: () => 'sensitive', metric })
+        expect(project(messages)).toBe(messages)
+    }
+    expect(metric.mock.calls[0][0]).toEqual({ guard: 2 })
+    expect(metric.mock.calls[1][0]).toMatchObject({ styleBlocked: true, preference: false })
+    expect(metric.mock.calls.flat().every((m) => Object.values(m).every((v) => ['number', 'boolean'].includes(typeof v)))).toBe(true)
+})

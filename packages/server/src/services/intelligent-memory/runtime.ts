@@ -97,7 +97,14 @@ export function memoryRunOptions(
         const target = memoryBinding(flow.flowData)
         if (!target || c.binding !== target.binding || !memory?.redisClient || new URL(memory.upstashBaseURL).origin !== target.origin)
             return {}
-        const runtime: MemoryRuntime = { config: c, sessionId, question, metric }
+        let lookupReady = false
+        let lookupFailed = false
+        const runtime: MemoryRuntime = {
+            config: c,
+            sessionId,
+            question,
+            metric: metric && ((values) => metric({ ...values, lookupReady, lookupFailed }))
+        }
         const secret = memorySecret()
         if ((c.stage3 || c.stage4) && !c.observe && scope && secret && /^[a-f0-9]{64}$/.test(scope)) {
             let preference: string | undefined
@@ -111,6 +118,7 @@ export function memoryRunOptions(
             void memory.redisClient
                 .eval(script, keys, [sessionId])
                 .then((value: any) => {
+                    lookupReady = true
                     if (c.stage4 && Array.isArray(value)) {
                         adaptive = value[1]
                         value = value[0]
@@ -123,7 +131,9 @@ export function memoryRunOptions(
                     )
                     if (style) preference = '[Saved writing preference. Current instructions take precedence.] ' + styles[style]
                 })
-                .catch(() => undefined)
+                .catch(() => {
+                    lookupFailed = true
+                })
         }
         return { intelligentMemory: runtime }
     } catch {
