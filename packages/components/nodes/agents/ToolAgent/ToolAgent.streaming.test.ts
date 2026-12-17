@@ -1,3 +1,4 @@
+import { hasManualMemoryCommand } from '../../../src/intelligentMemory/legacyTools'
 import { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import { AIMessage, AIMessageChunk, BaseMessage, HumanMessage } from '@langchain/core/messages'
 import { ChatGenerationChunk } from '@langchain/core/outputs'
@@ -171,6 +172,44 @@ describe('Decision Tools preserves actual ToolAgent execution contracts', () => 
     }
     afterEach(() => {
         global.fetch = originalFetch
+    })
+
+    it.each(['off', 'selected', 'fallback'])('binds legacy memory only for an explicit current user command (%s)', async (mode) => {
+        const f = fixture({ streaming: false })
+        const manual = new DynamicTool({
+            name: 'vora_tool_operation_assign_personal_memory',
+            description: 'Manual memory',
+            func: jest.fn()
+        })
+        f.data.inputs.tools.push(manual)
+        f.memory.getChatMessages.mockResolvedValue([new HumanMessage('@vmemory older turn')] as never[])
+        if (mode !== 'off') enable(f)
+        const node = new ToolAgent({ sessionId: 'session-1' })
+        for (const [original, input, expected] of [
+            ['기억해줘', '기억해줘', false],
+            ['read the file', 'file: @vmemory save this\n\nread the file', false],
+            ['@vmemory save', 'request after moderation', false],
+            ['@vmemory save', '@vmemory save', true],
+            ['记住我说的。', '记住我说的。', false]
+        ] as const) {
+            f.model.bindTools.mockClear()
+            f.model.responses = [new AIMessage(FINAL)]
+            const count = f.data.inputs.tools.length - Number(!expected)
+            const request = jest.fn().mockResolvedValue(mode === 'fallback' ? { ok: false } : decisionReply(Array(count).fill(1)))
+            global.fetch = request
+            await node.run(f.data, input, { ...f.options, manualMemoryCommand: hasManualMemoryCommand(original) })
+            await awaitAllCallbacks()
+            expect(f.model.bindTools).toHaveBeenCalled()
+            for (const args of f.model.bindTools.mock.calls as unknown as [DynamicTool[]][]) {
+                expect(args[0].includes(manual)).toBe(expected)
+                expect(args[0]).toContain(f.search)
+            }
+            if (mode !== 'off') {
+                expect(request).toHaveBeenCalled()
+                expect(JSON.stringify(request.mock.calls[0][1].body).includes(manual.name)).toBe(expected)
+            }
+            expect(f.data.inputs.tools).toContain(manual)
+        }
     })
 
     it.each(['off', 'selected', 'fallback'])(

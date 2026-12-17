@@ -132,6 +132,15 @@ it('skips all reads in OFF, mismatch, observation, unsigned and session-only mod
     for (const flags of [{ enabled: false }, { version: 2 }, { binding: 'b'.repeat(64) }])
         expect(memoryRunOptions(flow(flags), session, question, memory, scope, undefined)).toEqual({})
     expect(memoryRunOptions(flow(), session, question, memory, undefined, undefined)).toEqual({})
+    const manual = request()
+    manual.body.question = '@vmemory remember my dog'
+    const [stamp, actor] = manual.headers['x-vora-memory'].split('.')
+    manual.headers['x-vora-memory'] = [stamp, actor, mac(['request-v1', stamp, actor, 'flow', session, url, manual.body.question])].join(
+        '.'
+    )
+    expect(admitMemory(manual, flow())).toBeUndefined()
+    expect(getMemoryAdmission(manual)).toBeUndefined()
+    expect(memoryRunOptions(flow(), session, manual.body.question, memory, scope, undefined)).toEqual({})
     expect(memoryRunOptions(flow(), session, question, { ...memory, upstashBaseURL: 'https://wrong.invalid' }, scope, undefined)).toEqual(
         {}
     )

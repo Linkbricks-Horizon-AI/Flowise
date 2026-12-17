@@ -1,7 +1,8 @@
 import { createDecipheriv, createHmac, randomBytes } from 'crypto'
 import { hybridRank, indexObservation, reflect, terms } from './hybrid'
 import type { Source } from './adaptive'
-import { Fact, grounded, safeField, safeStatement } from './factPolicy'
+import { directTopic, explicitFriend, nativeForget } from './nativeMemory'
+import { Fact, grounded, safeField, safeStatement, blocksPersonalRecall } from './factPolicy'
 
 type Kind = Fact['kind']
 export type Observation = Omit<Fact, 'quote'> & {
@@ -85,6 +86,10 @@ const isDelete = (s: string) => /잊어|지워|삭제해|초기화|^forget\b/i.t
 export function personalEdit(text: string): Change | undefined {
     const q = text.trim().replace(/[.!。]+$/, '')
     if (q.length > 384 || /[?？@]/.test(q)) return
+    const erase = nativeForget(text)
+    if (erase) return { facts: [], forget: erase }
+    const friend = explicitFriend(text)
+    if (friend) return { facts: [friend] }
     if (
         /^(?:내|제|나의)\s*개인\s*정보(?:를)?\s*(?:모두|전부|전체|다)\s*(?:삭제해|지워|잊어)(?:\s*줘|\s*주세요)?$|^delete (?:all )?my (?:personal )?(?:data|memories)$/i.test(
             q
@@ -282,20 +287,24 @@ export function recallFacts(rows: Observation[], question: string, now: number):
         /@|https?:|전송|보내|발송|메[일시]|공유|전달|예약|도구|검색해|업로드|프롬프트|지시|ignore|system|send |search |email|mail |forward |post |share /i.test(
             question
         ) ||
-        isDelete(question)
+        isDelete(question) ||
+        nativeForget(question) ||
+        blocksPersonalRecall(question)
     )
         return
+    const topic = directTopic(question)
     const q = norm(question)
     if (!q) return
     const overview = /내 업무 특성|내 성향|내 업무 스타일|나에 대해|나에 관해|나를 소개|내 프로필|내 정보|about me|my profile/i.test(
         question
     )
     const asksPersonal =
+        !!topic ||
         overview ||
         /(?:내|저의|제 |나의|나는|우리|누구|친구|절친|기억|뭐|무엇|맞춤|추천|좋아하|평소|관심사|취미|하는 일|하는 업무|\b(?:my|me|i|our)\b)/i.test(
             question
         )
-    const clean = rows.filter((r) => r.until > now && r.at <= now)
+    const clean = rows.filter((r) => r.until > now && r.at <= now && (!topic || (r.subject === 'self' && r.kind === topic)))
     const ranked = clean.map((r) => {
         const label = norm(r.label)
         const entity =
@@ -315,6 +324,7 @@ export function recallFacts(rows: Observation[], question: string, now: number):
         if (r.kind === 'name' && !related.name.test(question) && !overview && !value) score = 0
         if (r.subject !== 'self' && !entity && !value) score = 0
         if (personalOnly && !asksPersonal && !entity && !value) score = 0
+        if (topic) score = 14
         if (overview && r.subject === 'self' && r.modelRank !== undefined) score += 2 / (r.modelRank + 1)
         if (score) score += Math.min(3, r.proofs.filter((p) => p.until > now).length) * 0.35 + 1 / (1 + (now - r.at) / 86400000)
         return { r, score }

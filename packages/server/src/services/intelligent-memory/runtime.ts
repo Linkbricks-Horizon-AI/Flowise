@@ -1,3 +1,4 @@
+import { directTopic } from './nativeMemory'
 import { Queue } from 'bullmq'
 import { safeStatement } from './factPolicy'
 import { embedding, terms } from './hybrid'
@@ -50,6 +51,7 @@ export function admitMemory(req: { body: IncomingInput; headers?: Record<string,
             !chatId ||
             chatId !== overrideConfig?.sessionId ||
             typeof question !== 'string' ||
+            /@vmemory/i.test(question.normalize('NFKC')) ||
             question.length > 2048 ||
             !/^[a-f0-9-]{36}$/i.test(chatId)
         )
@@ -120,6 +122,7 @@ export function memoryRunOptions(
             ((!scope || !memorySecret()) && !c.observe) ||
             /smart/i.test(flow.name) ||
             typeof question !== 'string' ||
+            /@vmemory/i.test(question.normalize('NFKC')) ||
             question.length > 2048
         )
             return {}
@@ -146,10 +149,17 @@ export function memoryRunOptions(
             if (c.stage4) {
                 runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
                 const edit = personalEdit(question)
-                if (edit || (/기억해|잊어줘|지워줘|\b(?:remember that|forget)\b/i.test(question) && !/[?？]/.test(question))) {
+                runtime.directRecall = !!directTopic(question)
+                if (
+                    edit ||
+                    (/기억해|잊어줘|지워줘|\b(?:remember that|forget|merke dir|merk dir|bitte merken|recuerda|lembre|retiens)\b|(?<!\p{L})запомни(?!\p{L})|记住|記住|覚えて/iu.test(
+                        question
+                    ) &&
+                        !/[?？]/.test(question))
+                ) {
                     runtime.notice = edit?.forget
-                        ? '[The verified user has requested erasure from private conversation memory. This request is processed separately after the reply. Acknowledge the request only, without claiming completion, requesting a second confirmation, mentioning another memory system or suggesting commands. 한국어 예시: 개인 기억 삭제 요청을 접수했습니다.]'
-                        : '[Private memory is enabled. A separate service checks user statements after the answer. Acknowledge naturally. Never request a special tag or claim storage or deletion has already succeeded.]'
+                        ? '[The verified user has requested erasure from private conversation memory. This request is processed separately after the reply. Acknowledge the request only, without claiming completion, requesting a second confirmation, mentioning another memory system or suggesting commands. Reply in the user’s current language. No tag is required.]'
+                        : '[Private memory is enabled. A separate service checks user statements after the answer. Acknowledge naturally in the user’s current language. Never request a special tag or claim storage or deletion has already succeeded.]'
                 }
                 runtime.personal = () => runtime.notice || (Date.now() < validBefore ? hint : undefined)
             }
@@ -220,11 +230,13 @@ async function searchArchive(
     question: string,
     limit: number
 ) {
+    const topic = directTopic(question)
     if (
         searching >= 24 ||
         !process.env.REDIS_URL ||
-        !safeStatement(question.replace(/[?？]/g, ' ')) ||
-        !/(?:내|나의|저의|제 |우리|친구|절친|기억|평소|성향|좋아|취미|업무|담당|직업|프로젝트|\b(?:my|me|our)\b)/i.test(question)
+        !safeStatement(question.replace(/[?？؟¿]/g, ' ')) ||
+        (!topic &&
+            !/(?:내|나의|저의|제 |우리|친구|절친|기억|평소|성향|좋아|취미|업무|담당|직업|프로젝트|\b(?:my|me|our)\b)/i.test(question))
     )
         return
     searching++
@@ -233,7 +245,7 @@ async function searchArchive(
         const until = Date.now() + 2400
         const nonce = randomBytes(32).toString('hex')
         const vector = embedding(question).toString('base64')
-        const sparseVector = sparseTerms(secret, base, terms(question))
+        const sparseVector = sparseTerms(secret, base, topic ? [topic, ...terms(question)] : terms(question))
         if (!sparseVector.indices.length) return
         const key = mac(secret, ['worker-v4', flowId])
         const signature = mac(key, ['recall-v1', prefix, scope, revision, until, nonce, vector, sparseVector.indices, sparseVector.values])

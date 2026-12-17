@@ -6,6 +6,7 @@ import { DataSource } from 'typeorm'
 import { v4 as uuidv4 } from 'uuid'
 import { omit, cloneDeep } from 'lodash'
 import {
+    hasManualMemoryCommand,
     IFileUpload,
     convertSpeechToText,
     convertTextToSpeechStream,
@@ -338,6 +339,9 @@ export const executeFlow = async ({
 
     let question = incomingInput.question || '' // Ensure question is never undefined
     let overrideConfig = incomingInput.overrideConfig ?? {}
+    // Capture the user's original message before file text, transcription, or
+    // downstream tool output can become part of the agent's final input.
+    const manualMemoryCommand = !isTool && !isEvaluation && !evaluationRunId && hasManualMemoryCommand(incomingInput.question)
     const uploads = incomingInput.uploads
     const prependMessages = incomingInput.history ?? []
     const streaming = incomingInput.streaming ?? false
@@ -810,7 +814,8 @@ export const executeFlow = async ({
             streamProgress: incomingInput.streamProgress === true,
             evaluationRunId,
             updateStorageUsage,
-            checkStorage
+            checkStorage,
+            manualMemoryCommand
         }
 
         /*** Run the ending node ***/

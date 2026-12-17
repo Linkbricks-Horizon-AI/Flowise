@@ -1,3 +1,4 @@
+import { currentTurnTools } from '../../../src/intelligentMemory/legacyTools'
 import { createMemoryProjection, privateAnswerOnly } from '../../../src/intelligentMemory/projection'
 import { flatten } from 'lodash'
 import { BaseMessage } from '@langchain/core/messages'
@@ -273,7 +274,10 @@ const prepareAgent = async (
     let systemMessage = nodeData.inputs?.systemMessage as string
     const originalSystemMessage = systemMessage
     let tools = nodeData.inputs?.tools
-    tools = flatten(tools).filter((t: any) => t != null)
+    const registered = flatten<{ name: string }>(tools).filter((t) => t != null)
+    // Authorize against both the original user request and the current moderated
+    // turn. An attachment, a prior turn or a model-generated tag is insufficient.
+    tools = currentTurnTools(registered, options?.manualMemoryCommand === true && !options?.intelligentMemory ? flowObj.input : undefined)
     const memoryKey = memory.memoryKey ? memory.memoryKey : 'chat_history'
     const inputKey = memory.inputKey ? memory.inputKey : 'input'
     const prependMessages = options?.prependMessages
@@ -385,7 +389,7 @@ const prepareAgent = async (
                 ? validateDecisionToolContext(
                       originalSystemMessage,
                       decisionOptions.manifest,
-                      new Set(tools.flatMap((t: any) => [t.name, getDecisionToolName(t)]))
+                      new Set(registered.flatMap((t: any) => [t.name, getDecisionToolName(t)]))
                   )
                 : undefined
         const runtime = new DecisionToolsRuntime(tools, {

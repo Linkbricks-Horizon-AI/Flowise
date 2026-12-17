@@ -212,7 +212,12 @@ export async function complete(
     for (const [index, raw] of rows.entries()) {
         if (!raw) continue
         const text = sourceContent(raw)
-        if (!text || !matches(tag, mac(secret, ['request-v1', time, owner, flow.id, b.session, origin, text]))) continue
+        if (
+            !text ||
+            /@vmemory/i.test(text.normalize('NFKC')) ||
+            !matches(tag, mac(secret, ['request-v1', time, owner, flow.id, b.session, origin, text]))
+        )
+            continue
         const position = n - 1 - 2 * index
         const fingerprint = mac(secret, [
             'content-v4',
@@ -418,6 +423,18 @@ export async function commitTask(p: Policy, b: any) {
         const input = factInput(sourceContent(raw))
         if (!input || !Array.isArray(b.facts) || b.facts.length > 5 || !b.facts.every((r: Fact) => grounded(input, r))) return skip
         const lease = JSON.stringify({ lease: b.lease, ref: b.ref, generation: b.generation })
+        if (!b.facts.length) {
+            // A rejected statement must not rewrite or extend a user's active memory.
+            await p.store(
+                'EVAL',
+                "if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1],KEYS[2]) end return 0",
+                2,
+                lockKey(t),
+                jobKey(b.ref),
+                lease
+            )
+            return skip
+        }
         const written = await updateBank(
             p.store,
             p.secret,

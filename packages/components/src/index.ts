@@ -23,6 +23,7 @@ export * from './utils'
 export * from './validator'
 
 export * from './intelligentMemory/config'
+export { hasManualMemoryCommand } from './intelligentMemory/legacyTools'
 export type { MemoryRuntime } from './intelligentMemory/projection'
 export * from './decisionTools/config'
 export * from './decisionTools/runtime'

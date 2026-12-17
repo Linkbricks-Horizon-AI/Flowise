@@ -8,6 +8,7 @@ export interface MemoryRuntime {
     preference?: () => string | undefined
     adaptive?: () => string | undefined
     personal?: () => string | undefined
+    directRecall?: boolean
     notice?: string
     metric?: (values: Record<string, number | boolean>) => void
 }
@@ -68,7 +69,7 @@ export function privateAnswerOnly(runtime?: MemoryRuntime): boolean {
         /^(?:나의|내가|내|저의|제가|제|우리)(?:말했던|알려준|담당하는|진행중인|담당중인|현재|가장좋아하는|좋아하는)?(?:가장친한친구|제일친한친구|젤ㄹ?친한친구|친한친구|절친|친구|베프|엄마|아빠|남편|아내|동생|강아지|고양이|반려견|반려묘|이름|직업|직장|하는일|담당업무|회사|사는곳|거주도시|프로젝트|음식|취미|목표|프로필|성향|취향)(?:의?이름)?(?:이|가|은|는)?(?:누구|누구야|누구지|누구였지|뭐야|뭐지|뭐였지|뭐니|무엇인가요|어디야|기억해|기억나|알려줘|말해줘|어떻게돼|어떻게되지)?$/
     const en =
         /^(?:whois|whatis|what's|who's|doyouremember)my(?:bestfriend|closestfriend|friend|wife|husband|dog|cat|name|job|profession|company|hobby|project|favoritefood|profile)(?:'sname|name)?$/
-    if (!ko.test(q) && !en.test(q)) return false
+    if (!runtime.directRecall && !ko.test(q) && !en.test(q)) return false
     try {
         return !!runtime.personal()
     } catch {

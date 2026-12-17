@@ -168,9 +168,10 @@ export default function IntelligentMemory() {
                         onChange={(e) => patch({ quickRecallLimit: e.target.value })}
                     />
                     <Alert severity='info'>
-                        Eligible statements up to 384 characters may be analyzed by an external model. Saved facts stay in Vector while the
-                        account is active, even after chat history expires. Use “Forget my best friend” or “Forget all memories” to remove
-                        facts. Inferred writing preferences need three examples in two chats.
+                        An external model may analyze eligible messages up to 1,024 characters. Above 384 characters, only first-person
+                        statements are sent. Saved facts stay in Vector while the account is active, even after chat history expires. Use
+                        “Forget my best friend” or “Forget all memories” to remove facts. Inferred writing preferences need three examples
+                        in two chats.
                     </Alert>
                 </Stack>
             )}
