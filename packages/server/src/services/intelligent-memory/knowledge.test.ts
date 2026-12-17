@@ -1,5 +1,6 @@
 import {
     bankKey,
+    openPreview,
     resolveArchive,
     vectorTask,
     type VectorChange,
@@ -209,6 +210,13 @@ it('keeps the signed, owner-bound Vector fact readable after Redis expiry and re
     expect(JSON.stringify(Array.from(fields))).not.toContain('가람')
     state = ['', []]
     const later = now + 200000
+    const packed = ['v' + claim.archive, 'e' + fields.get(claim.field!)]
+    const local = openPreview(secret, base, packed, later, [])
+    expect(recallFacts(local, '내 절친 이름은?', later)).toContain('가람')
+    expect(openPreview(secret, base, packed, later, local)).toEqual([])
+    expect(openPreview(secret, base, packed.slice(0, 1), later, [])).toEqual([])
+    expect(openPreview(secret, base + 'other', packed, later, [])).toEqual([])
+    expect(openPreview(secret, base, [packed[0], packed[1].slice(0, -3)], later, [])).toEqual([])
     const actual = await resolveArchive(store, secret, base, [claim.archive], later)
     expect(recallFacts(actual, '내 절친 이름은?', later)).toContain('가람')
     expect(await resolveArchive(store, secret, base + 'other', [claim.archive], later)).toEqual([])

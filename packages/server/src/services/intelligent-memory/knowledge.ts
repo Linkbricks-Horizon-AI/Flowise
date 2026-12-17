@@ -369,6 +369,39 @@ local function readBank(base)
  return out
 end
 `
+// A US region query often finishes after tool selection. Materialize a bounded, revocable
+// read model of confirmed Vector facts without copying the quote, session, proofs or transcript.
+export const readPreviewLua = `
+local function preview(base,hot)
+ local count=redis.call('HLEN',base..':directory')
+ local refs={}
+ if count>#hot then
+   for _,field in ipairs(redis.call('ZREVRANGE',base..':recency',0,47)) do
+     local item=redis.call('HGET',base..':preview',field)
+     local entry=redis.call('HGET',base..':directory',field)
+     -- Keep the result at two levels. Some Upstash clients leave deeper arrays base64 encoded.
+     if item and entry then
+       table.insert(refs,'v'..item)
+       table.insert(refs,'e'..entry)
+     end
+   end
+ end
+ return {count,refs}
+end
+`
+export const cacheVectorLua = `
+local function cache(base,field,id,record,score)
+ local entry=redis.call('HGET',base..':directory',field)
+ if not entry or cjson.decode(entry)[1].id~=id then return end
+ redis.call('HSET',base..':preview',field,record)
+ redis.call('ZADD',base..':recency',score,field)
+ local oldest=redis.call('ZRANGE',base..':recency',0,-49)
+ for _,old in ipairs(oldest) do
+   redis.call('HDEL',base..':preview',old)
+   redis.call('ZREM',base..':recency',old)
+ end
+end
+`
 const updateLua = `
 local base=KEYS[1]
 if ARGV[15]~='' and redis.call('EXISTS',ARGV[15]..':closed')==1 then return -1 end
@@ -415,7 +448,11 @@ if ARGV[13]~='' then
  if #top>1 then redis.call('PEXPIREAT',ARGV[13],top[2]) end
 end
 if ARGV[15]~='' then
- for _,field in ipairs(cjson.decode(ARGV[17])) do redis.call('HDEL',base..':directory',field) end
+ for _,field in ipairs(cjson.decode(ARGV[17])) do
+   redis.call('HDEL',base..':directory',field)
+   redis.call('HDEL',base..':preview',field)
+   redis.call('ZREM',base..':recency',field)
+ end
  for _,pair in ipairs(cjson.decode(ARGV[18])) do redis.call('HSET',base..':directory',pair[1],pair[2]) end
  if redis.call('HLEN',base..':directory')>0 then redis.call('ZADD',ARGV[15],0,ARGV[16]) else redis.call('ZREM',ARGV[15],ARGV[16]) end
 end
@@ -627,18 +664,25 @@ export async function vectorTask(store: Store, secret: string, revision: number,
     // Preserve the original deadline. Never recreate a forgotten record on late completion.
     const saved = await store(
         'EVAL',
-        `
+        cacheVectorLua +
+            `
  if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
  if redis.call('EXISTS',KEYS[2])~=1 then return -1 end
  redis.call('SET',KEYS[2],ARGV[2],'KEEPTTL')
  redis.call('SET',KEYS[1],ARGV[3],'KEEPTTL')
+ cache(KEYS[3],ARGV[4],ARGV[5],ARGV[6],tonumber(ARGV[7]))
  return 1`,
-        2,
+        3,
         base + ':version',
         key,
+        base,
         version,
         seal(row, secret, base),
-        [version.split('/')[0], randomBytes(24).toString('hex'), version.split('/')[2] || '[]'].join('/')
+        [version.split('/')[0], randomBytes(24).toString('hex'), version.split('/')[2] || '[]'].join('/'),
+        topic(secret, base, row),
+        job.id,
+        archiveFact(secret, base, row),
+        row.at
     )
     return { status: saved === 1 ? 'committed' : saved === 0 ? 'busy' : 'skip' }
 }
@@ -764,7 +808,7 @@ export async function drainRetired(store: Store, secret: string, outbox: string)
     for _,id in ipairs(redis.call('ZRANGE',base,0,47)) do
         if #id==64 and string.match(id,'^%x+$') then redis.call('DEL',base..':'..id) end
     end
-    redis.call('DEL',base,base..':version',KEYS[5],KEYS[6],KEYS[7],KEYS[8])
+    redis.call('DEL',base,base..':version',base..':recency',base..':preview',KEYS[5],KEYS[6],KEYS[7],KEYS[8])
     if redis.call('HLEN',base..':directory')==0 then redis.call('ZREM',KEYS[2],ARGV[2]) end
     if redis.call('ZCARD',KEYS[2])==0 then redis.call('ZREM',KEYS[1],ARGV[1]) end
     return 1`,
@@ -788,9 +832,9 @@ function archiveFact(secret: string, base: string, row: Observation) {
     const fact = { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank }
     return JSON.stringify([fact, authenticateRecord(secret, base + ':archive', fact)])
 }
-export async function resolveArchive(store: Store, secret: string, base: string, items: unknown[], now: number): Promise<Observation[]> {
+function unpackArchive(secret: string, base: string, items: unknown[], now: number): Observation[] {
     const candidates: Observation[] = []
-    for (const raw of items.slice(0, 12)) {
+    for (const raw of items.slice(0, maxRows)) {
         try {
             if (typeof raw !== 'string' || raw.length > 2050) continue
             const [fact, tag] = JSON.parse(raw)
@@ -800,6 +844,36 @@ export async function resolveArchive(store: Store, secret: string, base: string,
             /* never trust malformed search results */
         }
     }
+    return candidates
+}
+
+export function openPreview(secret: string, base: string, pairs: unknown, now: number, hot: Observation[]): Observation[] {
+    if (!Array.isArray(pairs)) return []
+    const seen = new Set(hot.map((o) => o.vectorId))
+    const current: Observation[] = []
+    for (let i = 0; i < Math.min(pairs.length, maxRows * 2); i += 2) {
+        const pair = [pairs[i], pairs[i + 1]]
+        try {
+            if (typeof pair[0] !== 'string' || typeof pair[1] !== 'string' || !pair[0].startsWith('v') || !pair[1].startsWith('e')) continue
+            const entry = parseEntry(secret, base, pair[1].slice(1))
+            if (seen.has(entry.id)) continue
+            const [o] = unpackArchive(secret, base, [pair[0].slice(1)], now)
+            if (!o || o.vectorId !== entry.id || topic(secret, base, o) !== entry.slot) continue
+            current.push(o)
+            seen.add(entry.id)
+        } catch {
+            /* ignore corrupt or obsolete materialized records */
+        }
+    }
+    return current
+}
+
+export function cacheRows(secret: string, base: string, rows: Observation[]) {
+    return rows.slice(0, 12).map((row) => [topic(secret, base, row), row.vectorId, archiveFact(secret, base, row)])
+}
+
+export async function resolveArchive(store: Store, secret: string, base: string, items: unknown[], now: number): Promise<Observation[]> {
+    const candidates = unpackArchive(secret, base, items.slice(0, 12), now)
     const entries = await directory(
         store,
         secret,

@@ -1,7 +1,19 @@
 import { Queue } from 'bullmq'
 import { safeStatement } from './factPolicy'
 import { embedding, terms } from './hybrid'
-import { resolveArchive, sparseTerms, bankKey, openFacts, readBankLua, recallFacts, personalEdit } from './knowledge'
+import {
+    readPreviewLua,
+    cacheVectorLua,
+    cacheRows,
+    openPreview,
+    resolveArchive,
+    sparseTerms,
+    bankKey,
+    openFacts,
+    readBankLua,
+    recallFacts,
+    personalEdit
+} from './knowledge'
 import { randomBytes, createHmac, timingSafeEqual } from 'crypto'
 import { MemoryRuntime, readIntelligentMemory } from 'flowise-components'
 import type { IChatFlow, IncomingInput } from '../../Interface'
@@ -78,12 +90,19 @@ local entry=redis.call('LINDEX',source,-r.position)
 if not entry or #entry>2048 or redis.sha1hex(entry)~=r.digest then return nil end
 return record
 `
-const READ_BOTH =
+const READ_RECENT =
     readBankLua +
+    readPreviewLua +
+    `
+local hot=readBank(KEYS[3])
+local archived=preview(KEYS[3],hot)
+`
+const READ_BOTH =
+    READ_RECENT +
     'local function style()\n' +
     READ_STYLE +
-    '\nend\nreturn {style() or false, redis.call("GET",KEYS[2]),readBank(KEYS[3]),redis.call("HLEN",KEYS[3]..":directory")}'
-const READ_ADAPTIVE = readBankLua + 'return {false,redis.call("GET",KEYS[2]),readBank(KEYS[3]),redis.call("HLEN",KEYS[3]..":directory")}'
+    '\nend\nreturn {style() or false,redis.call("GET",KEYS[2]),hot,archived[1],archived[2]}'
+const READ_ADAPTIVE = READ_RECENT + 'return {false,redis.call("GET",KEYS[2]),hot,archived[1],archived[2]}'
 export function memoryRunOptions(
     flow: IChatFlow,
     sessionId: string,
@@ -127,8 +146,9 @@ export function memoryRunOptions(
                 runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
                 const edit = personalEdit(question)
                 if (edit || (/기억해|잊어줘|지워줘|\b(?:remember that|forget)\b/i.test(question) && !/[?？]/.test(question))) {
-                    runtime.notice =
-                        '[Private memory is enabled. A separate service checks user statements after the answer. Acknowledge naturally. Never request a special tag or claim storage or deletion has already succeeded.]'
+                    runtime.notice = edit?.forget
+                        ? '[The verified user has requested erasure from private conversation memory. This request is processed separately after the reply. Acknowledge the request only, without claiming completion, requesting a second confirmation, mentioning another memory system or suggesting commands. 한국어 예시: 개인 기억 삭제 요청을 접수했습니다.]'
+                        : '[Private memory is enabled. A separate service checks user statements after the answer. Acknowledge naturally. Never request a special tag or claim storage or deletion has already succeeded.]'
                 }
                 runtime.personal = () => runtime.notice || (Date.now() < validBefore ? hint : undefined)
             }
@@ -142,12 +162,18 @@ export function memoryRunOptions(
                     if (c.stage4 && Array.isArray(value)) {
                         adaptive = value[1]
                         const facts = openFacts(value[2], secret, base)
+                        const now = Date.now()
+                        // Keep recent facts and the original CPU budget. Match older items separately on a miss.
                         if (facts.length) {
-                            const now = Date.now()
                             hint = recallFacts(facts, question, now)
                             validBefore = Math.min(...facts.filter((o) => o.until > now).map((o) => o.until))
                         }
-                        if (!hint && !runtime.notice && Number(value[3]) > facts.length && flow.id) {
+                        const preview = !hint && !runtime.notice ? openPreview(secret, base, value[4], now, facts) : []
+                        if (preview.length) {
+                            hint = recallFacts(preview, question, now)
+                            validBefore = now + 5000
+                        }
+                        if (!hint && !runtime.notice && Number(value[3]) > facts.length + preview.length && flow.id) {
                             void searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question)
                                 .then((result) => {
                                     if (result) {
@@ -240,7 +266,21 @@ async function searchArchive(client: any, secret: string, flowId: string, scope:
             const store = async (_command: string | number, k: string | number, ...fields: (string | number)[]) =>
                 client.eval("return redis.call('HMGET',KEYS[1],unpack(ARGV))", [k], fields)
             const rows = await resolveArchive(store, secret, base, results, Date.now())
-            if (Date.now() < until) return recallFacts(rows, question, Date.now())
+            if (rows.length && Date.now() < until) {
+                const result = recallFacts(rows, question, Date.now())
+                if (result)
+                    void client
+                        .eval(
+                            cacheVectorLua +
+                                `
+                  for _,r in ipairs(cjson.decode(ARGV[1])) do cache(KEYS[1],r[1],r[2],r[3],tonumber(ARGV[2])) end
+                  return 1`,
+                            [base],
+                            [JSON.stringify(cacheRows(secret, base, rows)), Date.now()]
+                        )
+                        .catch(() => undefined)
+                return result
+            }
             return
         }
     } finally {
