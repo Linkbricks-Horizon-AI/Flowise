@@ -194,3 +194,59 @@ it('issues a separate acknowledgement and projects only a signed relevant live i
         else process.env.VORA_MEMORY_MAIN_FLOW_ID = old
     }
 })
+
+it('changes the fast window without moving the authenticated bank or bypassing optimistic settings checks', async () => {
+    const old = process.env.VORA_MEMORY_MAIN_FLOW_ID
+    try {
+        process.env.VORA_MEMORY_MAIN_FLOW_ID = 'flow'
+        const row = flow({ stage4: true })
+        const db: any = {
+            getRepository: () => ({
+                findOneBy: async () => row,
+                createQueryBuilder: () => ({
+                    update() {
+                        return this
+                    },
+                    set(data: any) {
+                        Object.assign(row, data)
+                        return this
+                    },
+                    where() {
+                        return this
+                    },
+                    execute: async () => ({ affected: 1 })
+                })
+            })
+        }
+        const req = request()
+        const proof = admitMemory(req, row)
+        expect(proof).toBeDefined()
+        const read = () =>
+            memoryRunOptions(
+                row,
+                session,
+                question,
+                { upstashBaseURL: url, redisClient: { eval: async () => [] } },
+                getMemoryAdmission(req),
+                undefined
+            ).intelligentMemory!
+        expect(read().config.quickRecallLimit).toBe(48)
+        const change = (quickRecallLimit: unknown, expectedRevision: number) =>
+            saveMemorySettings(db, 'flow', 'ws', { ...options, stage4: true, expectedRevision, quickRecallLimit, memoryRevision: 777 })
+        for (const value of [7, 129, 10.5, '64', null]) await expect(change(value, 1)).rejects.toThrow('Check')
+        for (const [idx, n] of [8, 128, 48].entries()) {
+            await change(n, idx + 1)
+            const config = JSON.parse(row.apiConfig)
+            expect(config.decisionTools.enabled).toBe(true)
+            expect(config.intelligentMemory).toMatchObject({ quickRecallLimit: n, revision: idx + 2, memoryRevision: 1 })
+            expect(read().config.quickRecallLimit).toBe(n)
+            expect(admitMemory(req, row)).toBe(proof)
+            await expect(change(n, idx + 1)).rejects.toThrow('changed')
+        }
+        await saveMemorySettings(db, 'flow', 'ws', { ...options, stage4: true, expectedRevision: 4, stage1: false })
+        expect(admitMemory(req, row)).not.toBe(proof)
+    } finally {
+        if (old === undefined) delete process.env.VORA_MEMORY_MAIN_FLOW_ID
+        else process.env.VORA_MEMORY_MAIN_FLOW_ID = old
+    }
+})

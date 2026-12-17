@@ -34,6 +34,7 @@ function settings(flow) {
         stage3: value?.stage3 ?? false,
         stage4: value?.stage4 ?? false,
         observe: value?.observe ?? true,
+        quickRecallLimit: value?.quickRecallLimit ?? 48,
         recentTurns: value?.recentTurns ?? 6,
         minTokens: value?.minTokens ?? 8192,
         expectedRevision: value?.revision ?? 0
@@ -70,6 +71,8 @@ export default function IntelligentMemory() {
     const invalid =
         draft.enabled &&
         (!active ||
+            (draft.stage4 &&
+                (!Number.isInteger(+draft.quickRecallLimit) || +draft.quickRecallLimit < 8 || +draft.quickRecallLimit > 128)) ||
             !Number.isInteger(+draft.recentTurns) ||
             +draft.recentTurns < 2 ||
             +draft.recentTurns > 24 ||
@@ -80,7 +83,12 @@ export default function IntelligentMemory() {
         setBusy(true)
         try {
             const next = draft.enabled
-                ? { ...draft, recentTurns: +draft.recentTurns, minTokens: +draft.minTokens }
+                ? {
+                      ...draft,
+                      quickRecallLimit: draft.stage4 ? +draft.quickRecallLimit : settings(flow).quickRecallLimit,
+                      recentTurns: +draft.recentTurns,
+                      minTokens: +draft.minTokens
+                  }
                 : { ...settings(flow), enabled: false }
             const res = await chatflowsApi.updateIntelligentMemory(flow.id, next)
             if (!apply(res.data)) return
@@ -149,12 +157,22 @@ export default function IntelligentMemory() {
                 </Box>
             ))}
             {draft.enabled && draft.stage4 && (
-                <Alert severity='info'>
-                    A single message can save a fact about you or a person you mention. Eligible statements up to 384 characters may go to
-                    the external model. Memory expires within 30 days or earlier with the original TTL. Say “Forget my best friend” to
-                    remove a relationship or “Forget all memories” to reset personal memory. Inferred writing preferences need three
-                    examples in two chats.
-                </Alert>
+                <Stack spacing={1.5}>
+                    <TextField
+                        type='number'
+                        label='Fast recall limit'
+                        inputProps={{ min: 8, max: 128, step: 1 }}
+                        helperText='8–128 facts per user across private MAIN chats. Default 48. This does not limit total Vector storage or change the answer context budget.'
+                        disabled={busy}
+                        value={draft.quickRecallLimit}
+                        onChange={(e) => patch({ quickRecallLimit: e.target.value })}
+                    />
+                    <Alert severity='info'>
+                        Eligible statements up to 384 characters may be analyzed by an external model. Saved facts stay in Vector while the
+                        account is active, even after chat history expires. Use “Forget my best friend” or “Forget all memories” to remove
+                        facts. Inferred writing preferences need three examples in two chats.
+                    </Alert>
+                </Stack>
             )}
             {draft.enabled && draft.stage3 && (
                 <Alert severity='info'>
@@ -198,7 +216,7 @@ export default function IntelligentMemory() {
                     onChange={(e) => patch({ minTokens: e.target.value })}
                 />
             </Stack>
-            {invalid && <Alert severity='warning'>Select a stage and check the history limits.</Alert>}
+            {invalid && <Alert severity='warning'>Select a stage and check the memory limits.</Alert>}
             {notice && <Alert severity={notice.severity}>{notice.text}</Alert>}
             <Box>
                 <StyledButton variant='contained' disabled={busy || !!invalid} onClick={save}>

@@ -97,3 +97,26 @@ test('checks limits and refreshes conflicting settings without overwriting the s
     await waitFor(() => expect(toggle(/Enable Intelligent/).checked).toBe(false))
     expect(chatflowsApi.updateIntelligentMemory).toHaveBeenCalledTimes(1)
 })
+
+test('fast recall defaults to 48, accepts only 8–128 whole facts and survives save and reopen', async () => {
+    const { open } = setup()
+    const view = open()
+    const field = () => screen.getByRole('spinbutton', { name: 'Fast recall limit' })
+    expect(screen.queryByRole('spinbutton', { name: 'Fast recall limit' })).toBeNull()
+    click('Enable all stages')
+    expect(field().value).toBe('48')
+    for (const value of ['', '7', '128.1', '129']) {
+        fireEvent.change(field(), { target: { value } })
+        expect(screen.getByRole('button', { name: 'Save' }).disabled).toBe(true)
+    }
+    fireEvent.change(field(), { target: { value: '96' } })
+    click('Save')
+    await screen.findByText(/saved for new requests/)
+    expect(chatflowsApi.updateIntelligentMemory).toHaveBeenCalledWith(
+        'flow',
+        expect.objectContaining({ quickRecallLimit: 96, stage4: true, observe: false })
+    )
+    view.unmount()
+    open()
+    expect(field().value).toBe('96')
+})

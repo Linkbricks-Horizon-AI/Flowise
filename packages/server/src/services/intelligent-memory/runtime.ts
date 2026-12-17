@@ -94,8 +94,9 @@ const READ_RECENT =
     readBankLua +
     readPreviewLua +
     `
-local hot=readBank(KEYS[3])
-local archived=preview(KEYS[3],hot)
+local cap=math.max(8,math.min(128,tonumber(ARGV[2]) or 48))
+local hot=readBank(KEYS[3],cap)
+local archived=preview(KEYS[3],hot,cap)
 `
 const READ_BOTH =
     READ_RECENT +
@@ -155,8 +156,9 @@ export function memoryRunOptions(
             const script = c.stage4 && c.stage3 ? READ_BOTH : c.stage4 ? READ_ADAPTIVE : READ_STYLE
             const keys = ['im:v1:pref:' + scope]
             if (c.stage4) keys.push(adaptiveKey, base)
+            const limit = c.quickRecallLimit ?? 48
             void memory.redisClient
-                .eval(script, keys, [sessionId])
+                .eval(script, keys, c.stage4 ? [sessionId, String(limit)] : [sessionId])
                 .then((value: any) => {
                     lookupReady = true
                     if (c.stage4 && Array.isArray(value)) {
@@ -168,13 +170,13 @@ export function memoryRunOptions(
                             hint = recallFacts(facts, question, now)
                             validBefore = Math.min(...facts.filter((o) => o.until > now).map((o) => o.until))
                         }
-                        const preview = !hint && !runtime.notice ? openPreview(secret, base, value[4], now, facts) : []
+                        const preview = !hint && !runtime.notice ? openPreview(secret, base, value[4], now, facts, limit) : []
                         if (preview.length) {
                             hint = recallFacts(preview, question, now)
                             validBefore = now + 5000
                         }
                         if (!hint && !runtime.notice && Number(value[3]) > facts.length + preview.length && flow.id) {
-                            void searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question)
+                            void searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question, limit)
                                 .then((result) => {
                                     if (result) {
                                         hint = result
@@ -208,7 +210,16 @@ export function memoryRunOptions(
 // Search only on authenticated cache misses. This promise is never awaited by the agent or tool selector.
 let archiveQueue: Queue | undefined
 let searching = 0
-async function searchArchive(client: any, secret: string, flowId: string, scope: string, revision: number, base: string, question: string) {
+async function searchArchive(
+    client: any,
+    secret: string,
+    flowId: string,
+    scope: string,
+    revision: number,
+    base: string,
+    question: string,
+    limit: number
+) {
     if (
         searching >= 24 ||
         !process.env.REDIS_URL ||
@@ -273,10 +284,10 @@ async function searchArchive(client: any, secret: string, flowId: string, scope:
                         .eval(
                             cacheVectorLua +
                                 `
-                  for _,r in ipairs(cjson.decode(ARGV[1])) do cache(KEYS[1],r[1],r[2],r[3],tonumber(ARGV[2])) end
+                  for _,r in ipairs(cjson.decode(ARGV[1])) do cache(KEYS[1],r[1],r[2],r[3],tonumber(ARGV[2]),tonumber(ARGV[3])) end
                   return 1`,
                             [base],
-                            [JSON.stringify(cacheRows(secret, base, rows)), Date.now()]
+                            [JSON.stringify(cacheRows(secret, base, rows)), Date.now(), limit]
                         )
                         .catch(() => undefined)
                 return result

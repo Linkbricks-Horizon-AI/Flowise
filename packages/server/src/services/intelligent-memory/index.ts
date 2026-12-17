@@ -37,7 +37,10 @@ export function memoryBinding(flowData: string) {
 
 export async function saveMemorySettings(dataSource: DataSource, id: string, workspaceId: string, body: any) {
     if (!validMemoryChoices(body) || !Number.isSafeInteger((body as any).expectedRevision) || (body as any).expectedRevision < 0)
-        throw new InternalFlowiseError(StatusCodes.BAD_REQUEST, 'Check memory stages, history threshold and recent turns')
+        throw new InternalFlowiseError(
+            StatusCodes.BAD_REQUEST,
+            'Check memory stages, history threshold, recent turns and fast recall limit'
+        )
     return mutateApiConfig(dataSource, id, workspaceId, (current, row) => {
         const prev = current.intelligentMemory
         const revision = Number.isSafeInteger(prev?.revision) ? prev.revision : 0
@@ -58,6 +61,21 @@ export async function saveMemorySettings(dataSource: DataSource, id: string, wor
         const stage4 = body.stage4 ?? prev?.stage4 ?? false
         if (enabled && stage4 && id !== process.env.VORA_MEMORY_MAIN_FLOW_ID)
             throw new InternalFlowiseError(StatusCodes.BAD_REQUEST, 'Adaptive memory is available only on the configured MAIN workflow')
+        const quickRecallLimit = body.quickRecallLimit ?? prev?.quickRecallLimit ?? 48
+        const samePolicy =
+            prev?.version === 1 &&
+            prev?.enabled &&
+            enabled &&
+            prev?.stage4 &&
+            stage4 &&
+            revision > 0 &&
+            prev.binding === target?.binding &&
+            prev.stage1 === stage1 &&
+            prev.stage2 === stage2 &&
+            prev.stage3 === stage3 &&
+            prev.observe === observe &&
+            prev.recentTurns === recentTurns &&
+            prev.minTokens === minTokens
         const preserveStyle =
             prev?.enabled &&
             enabled &&
@@ -78,7 +96,11 @@ export async function saveMemorySettings(dataSource: DataSource, id: string, wor
             stage2,
             stage3,
             ...(stage4 || body.stage4 === false ? { stage4 } : {}),
-            ...(preserveStyle ? { styleRevision: prev.styleRevision ?? revision } : {}),
+            ...(preserveStyle ? { styleRevision: prev.styleRevision ?? prev.memoryRevision ?? revision } : {}),
+            ...(samePolicy
+                ? { memoryRevision: prev.memoryRevision ?? revision, ...(prev.styleRevision ? { styleRevision: prev.styleRevision } : {}) }
+                : {}),
+            ...(stage4 || body.quickRecallLimit !== undefined || prev?.quickRecallLimit !== undefined ? { quickRecallLimit } : {}),
             observe,
             recentTurns,
             minTokens,

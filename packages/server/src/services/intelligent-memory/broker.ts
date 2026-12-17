@@ -88,6 +88,7 @@ type Policy = {
     revision: number
     styleRevision: number
     stage3: boolean
+    quickRecallLimit?: number
     binding: string
     origin: string
     store: Store
@@ -149,6 +150,7 @@ async function current(db: EntityManager, lock: boolean, cleanupOnly = false): P
         flow,
         secret,
         revision: c?.revision ?? 0,
+        quickRecallLimit: c?.quickRecallLimit,
         styleRevision: c?.styleRevision ?? c?.revision ?? 0,
         stage3: !!c?.stage3,
         origin: target.origin,
@@ -535,7 +537,7 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
                 return res.sendStatus(401)
             const sync = async (manager: EntityManager, lock: boolean) => {
                 const p = await current(manager, lock)
-                return p ? vectorTask(p.store, p.secret, p.revision, data, lock ? data.neighbors : undefined) : skip
+                return p ? vectorTask(p.store, p.secret, p.revision, data, lock ? data.neighbors : undefined, p.quickRecallLimit) : skip
             }
             result = action === 'commit' ? await db.transaction((manager) => sync(manager, true)) : await sync(db.manager, false)
             logger.info('[AdaptiveMemory] index_' + action + ' ' + result.status)

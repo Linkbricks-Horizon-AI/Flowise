@@ -357,9 +357,9 @@ export function openFacts(blobs: unknown, secret: string, base: string): Observa
 }
 // Each observation expires separately, even when other memories are updated.
 export const readBankLua = `
-local function readBank(base)
+local function readBank(base,limit)
  local out={}
- local ids=redis.call('ZREVRANGE',base,0,47)
+ local ids=redis.call('ZREVRANGE',base,0,math.min(limit or 48,48)-1)
  for _,id in ipairs(ids) do
   if #id==64 and string.match(id,'^%x+$') then
    local v=redis.call('GET',base..':'..id)
@@ -372,11 +372,11 @@ end
 // A US region query often finishes after tool selection. Materialize a bounded, revocable
 // read model of confirmed Vector facts without copying the quote, session, proofs or transcript.
 export const readPreviewLua = `
-local function preview(base,hot)
+local function preview(base,hot,limit)
  local count=redis.call('HLEN',base..':directory')
  local refs={}
- if count>#hot then
-   for _,field in ipairs(redis.call('ZREVRANGE',base..':recency',0,47)) do
+ if count>#hot and #hot<limit then
+   for _,field in ipairs(redis.call('ZREVRANGE',base..':recency',0,limit-1)) do
      local item=redis.call('HGET',base..':preview',field)
      local entry=redis.call('HGET',base..':directory',field)
      -- Keep the result at two levels. Some Upstash clients leave deeper arrays base64 encoded.
@@ -390,12 +390,12 @@ local function preview(base,hot)
 end
 `
 export const cacheVectorLua = `
-local function cache(base,field,id,record,score)
+local function cache(base,field,id,record,score,limit)
  local entry=redis.call('HGET',base..':directory',field)
  if not entry or cjson.decode(entry)[1].id~=id then return end
  redis.call('HSET',base..':preview',field,record)
  redis.call('ZADD',base..':recency',score,field)
- local oldest=redis.call('ZRANGE',base..':recency',0,-49)
+ local oldest=redis.call('ZRANGE',base..':recency',0,-1-math.min(128,math.max(8,limit or 48)))
  for _,old in ipairs(oldest) do
    redis.call('HDEL',base..':preview',old)
    redis.call('ZREM',base..':recency',old)
@@ -608,7 +608,14 @@ export async function updateBank(
 // Vector jobs contain opaque references. No transcript, session id or credential leaves the broker.
 export type VectorChange = { op: 'index' | 'remove'; scope: string; revision: number; id: string; until: number }
 const skipVector = { status: 'skip' }
-export async function vectorTask(store: Store, secret: string, revision: number, job: VectorChange, neighbors?: unknown) {
+export async function vectorTask(
+    store: Store,
+    secret: string,
+    revision: number,
+    job: VectorChange,
+    neighbors?: unknown,
+    quickRecallLimit = 48
+) {
     if (
         job.op !== 'index' ||
         job.revision !== revision ||
@@ -670,7 +677,7 @@ export async function vectorTask(store: Store, secret: string, revision: number,
  if redis.call('EXISTS',KEYS[2])~=1 then return -1 end
  redis.call('SET',KEYS[2],ARGV[2],'KEEPTTL')
  redis.call('SET',KEYS[1],ARGV[3],'KEEPTTL')
- cache(KEYS[3],ARGV[4],ARGV[5],ARGV[6],tonumber(ARGV[7]))
+ cache(KEYS[3],ARGV[4],ARGV[5],ARGV[6],tonumber(ARGV[7]),tonumber(ARGV[8]))
  return 1`,
         3,
         base + ':version',
@@ -682,7 +689,8 @@ export async function vectorTask(store: Store, secret: string, revision: number,
         topic(secret, base, row),
         job.id,
         archiveFact(secret, base, row),
-        row.at
+        row.at,
+        quickRecallLimit
     )
     return { status: saved === 1 ? 'committed' : saved === 0 ? 'busy' : 'skip' }
 }
@@ -847,11 +855,11 @@ function unpackArchive(secret: string, base: string, items: unknown[], now: numb
     return candidates
 }
 
-export function openPreview(secret: string, base: string, pairs: unknown, now: number, hot: Observation[]): Observation[] {
+export function openPreview(secret: string, base: string, pairs: unknown, now: number, hot: Observation[], limit = 48): Observation[] {
     if (!Array.isArray(pairs)) return []
     const seen = new Set(hot.map((o) => o.vectorId))
     const current: Observation[] = []
-    for (let i = 0; i < Math.min(pairs.length, maxRows * 2); i += 2) {
+    for (let i = 0; i < Math.min(pairs.length, limit * 2) && current.length + hot.length < limit; i += 2) {
         const pair = [pairs[i], pairs[i + 1]]
         try {
             if (typeof pair[0] !== 'string' || typeof pair[1] !== 'string' || !pair[0].startsWith('v') || !pair[1].startsWith('e')) continue
