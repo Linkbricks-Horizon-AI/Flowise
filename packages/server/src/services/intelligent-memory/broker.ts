@@ -1,5 +1,8 @@
 import { factInput, grounded, type Fact } from './factPolicy'
 import {
+    bankKey,
+    openFacts,
+    readBankLua,
     drainRetired,
     memberKey,
     personalEdit,
@@ -516,10 +519,61 @@ export async function purgeTask(p: Pick<Policy, 'flow' | 'secret' | 'store'>, ke
         })
     }
 }
+// No free-text memory leaves the broker. Only matches for the authenticated member and live revision count.
+const normalize = (text: string) =>
+    text
+        .normalize('NFC')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\p{M}]+/gu, '')
+async function suggestionSignals(
+    policy: Pick<Policy, 'flow' | 'binding' | 'styleRevision' | 'revision' | 'secret' | 'store'>,
+    owner: string,
+    topic: string,
+    now = Date.now()
+) {
+    if (!/^[0-9a-f]{64}$/.test(owner) || !/^[\p{L}\p{M}\p{N} ’'・.-]{2,36}$/u.test(topic) || !policy.flow.workspaceId) return []
+    const { flow, secret, binding, revision, styleRevision } = policy
+    const scope = mac(secret, ['scope-v1', owner, flow.workspaceId, flow.id, binding, styleRevision])
+    const registry = 'im:v4:registry:' + mac(secret, ['eraser-v1', owner, flow.workspaceId, flow.id, binding])
+    const base = bankKey(scope, revision)
+    const rows = await policy.store(
+        'EVAL',
+        readBankLua +
+            `local expiry=redis.call('ZSCORE',KEYS[2],ARGV[1])
+             if not expiry or tonumber(expiry)<=tonumber(ARGV[2]) then return {} end
+             return readBank(KEYS[1])`,
+        2,
+        base,
+        registry,
+        revisionMember(secret, registry, scope, revision),
+        now
+    )
+    const needle = normalize(topic)
+    if (needle.length < 2) return []
+    const kinds = new Set<string>()
+    for (const row of openFacts(rows, secret, base)) {
+        if (row.subject !== 'self' || !['project', 'preference', 'goal', 'routine', 'decision'].includes(row.kind)) continue
+        if (!(row.at <= now && row.until > now && row.proofs?.some((p) => p.until > now))) continue
+        if (
+            [row.label, row.value, ...(row.aliases ?? [])].some((v) => {
+                const term = normalize(v)
+                return term.length >= 2 && (term.includes(needle) || needle.includes(term))
+            })
+        )
+            kinds.add(row.kind)
+    }
+    return [...kinds]
+}
+
 export async function memoryBroker(db: DataSource, req: Request, res: Response) {
     const action = req.params.action
     const secret = memorySecret()
-    if (!secret || !process.env.VORA_MEMORY_MAIN_FLOW_ID || !['claim', 'commit', 'complete'].includes(action) || !Buffer.isBuffer(req.body))
+    if (
+        !secret ||
+        !process.env.VORA_MEMORY_MAIN_FLOW_ID ||
+        !['claim', 'commit', 'complete', 'suggestion'].includes(action) ||
+        !Buffer.isBuffer(req.body)
+    )
         return res.sendStatus(404)
     try {
         const key = mac(secret, ['worker-v4', process.env.VORA_MEMORY_MAIN_FLOW_ID])
@@ -532,13 +586,24 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
             !uuid.test(nonce) ||
             !/^\d{13}$/.test(stamp) ||
             Math.abs(Date.now() - Number(stamp)) > 30000 ||
-            !matches(req.get('x-memory-signature'), sign(action === 'complete' ? secret : key, ['POST', path, stamp, nonce, body]))
+            !matches(
+                req.get('x-memory-signature'),
+                sign(action === 'complete' || action === 'suggestion' ? secret : key, ['POST', path, stamp, nonce, body])
+            )
         )
             return res.sendStatus(401)
         const data = JSON.parse(body)
         const queue = jobs()
         const client = await queue.client
         if (!(await client.set(prefix + ':nonce:' + nonce, '1', 'EX', 65, 'NX'))) return res.sendStatus(409)
+        // Separate service signature and nonce. Worker keys cannot authorize memory lookup.
+        if (action === 'suggestion') {
+            if (typeof data?.owner !== 'string' || !hex.test(data.owner) || typeof data.topic !== 'string' || data.topic.length > 96)
+                return res.sendStatus(400)
+            const active = await current(db.manager, false)
+            const signals = active ? await suggestionSignals(active, data.owner, data.topic) : []
+            return res.set('Cache-Control', 'no-store').json({ signals })
+        }
         let result
         const changes: VectorChange[] = []
         const publish = (op: VectorChange) => {
