@@ -22,6 +22,8 @@ export { tracingEnvEnabled } from './tracingEnv'
 export * from './utils'
 export * from './validator'
 
+export * from './intelligentMemory/config'
+export type { MemoryRuntime } from './intelligentMemory/projection'
 export * from './decisionTools/config'
 export * from './decisionTools/runtime'
 export * from './decisionTools/manifest'

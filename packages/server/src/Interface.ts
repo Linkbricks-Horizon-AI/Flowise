@@ -461,6 +461,7 @@ export interface IPredictionQueueAppServer {
 }
 
 export interface IExecuteFlowParams extends IPredictionQueueAppServer {
+    memoryScope?: string
     incomingInput: IncomingInput
     chatflow: IChatFlow
     chatId: string

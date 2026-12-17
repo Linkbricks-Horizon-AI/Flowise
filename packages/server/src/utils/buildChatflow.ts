@@ -1,4 +1,5 @@
 import { Request } from 'express'
+import { getMemoryAdmission, memoryRunOptions } from '../services/intelligent-memory/runtime'
 import { decisionToolsRunOptions } from '../services/decision-tools'
 import * as path from 'path'
 import { DataSource } from 'typeorm'
@@ -304,6 +305,7 @@ const getSetVariableNodesOutput = (reactFlowNodes: IReactFlowNode[]) => {
  * Function to traverse the flow graph and execute the nodes
  */
 export const executeFlow = async ({
+    memoryScope,
     componentNodes,
     incomingInput,
     chatflow,
@@ -767,6 +769,21 @@ export const executeFlow = async ({
 
         /*** Prepare run params ***/
         const runParams = {
+            ...(!isTool &&
+                !isInternal &&
+                !isEvaluation &&
+                !evaluationRunId &&
+                !files?.length &&
+                !uploads?.length &&
+                !prependMessages.length &&
+                !uploadedFilesContent &&
+                !('form' in incomingInput) &&
+                !('humanInput' in incomingInput) &&
+                endingNodeData.name === 'toolAgent' &&
+                sessionId === chatId &&
+                memoryRunOptions(chatflow, sessionId, finalQuestion, endingNodeData.inputs?.memory, memoryScope, (metric) => {
+                    logger.debug('[IntelligentMemory] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
+                })),
             ...decisionToolsRunOptions(appDataSource, chatflow, incomingInput, signal, (metric) => {
                 logger.debug('[DecisionTools] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
             }),
@@ -1075,7 +1092,9 @@ export const utilBuildChatflow = async (
 
         await checkPredictions(orgId, subscriptionId, appServer.usageCacheManager)
 
+        const scope = getMemoryAdmission(req)
         const executeData: IExecuteFlowParams = {
+            ...(scope && { memoryScope: scope }),
             incomingInput, // Use the defensively created incomingInput variable
             chatflow,
             chatId,

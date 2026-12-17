@@ -1,0 +1,108 @@
+import { createHmac, timingSafeEqual } from 'crypto'
+import { MemoryRuntime, readIntelligentMemory } from 'flowise-components'
+import type { IChatFlow, IncomingInput } from '../../Interface'
+import { memoryBinding, memorySecret } from './index'
+
+const admitted = new WeakMap<object, string>()
+export const getMemoryAdmission = (req: object) => admitted.get(req)
+
+const styles: Record<string, string> = {
+    concise: 'Prefer concise answers.',
+    detailed: 'Prefer detailed explanations.',
+    polite: 'Prefer polite language.',
+    table: 'Prefer tables for comparisons.'
+}
+
+function mac(key: string, fields: unknown[]) {
+    return createHmac('sha256', key).update(JSON.stringify(fields)).digest('hex')
+}
+
+// The server computes an opaque, policy-specific scope. Never accept an owner, policy or key via overrideConfig.
+export function admitMemory(req: { body: IncomingInput; headers?: Record<string, unknown> }, flow: IChatFlow): string | undefined {
+    try {
+        const proof = req.headers?.['x-vora-memory']
+        if (typeof proof !== 'string' || !/^\d{13}\.[a-f0-9]{64}\.[a-f0-9]{64}$/.test(proof)) return
+        const c = readIntelligentMemory(flow.apiConfig)
+        if (!c || c.observe || !flow.workspaceId || /smart/i.test(flow.name)) return
+        const secret = memorySecret()
+        const target = memoryBinding(flow.flowData)
+        const { question, chatId, overrideConfig } = req.body
+        if (
+            !secret ||
+            target?.binding !== c.binding ||
+            !chatId ||
+            chatId !== overrideConfig?.sessionId ||
+            typeof question !== 'string' ||
+            question.length > 2048 ||
+            !/^[a-f0-9-]{36}$/i.test(chatId)
+        )
+            return
+        const [time, owner, tag] = proof.split('.')
+        if (Math.abs(Date.now() - Number(time)) > 120000) return
+        const expected = mac(secret, ['request-v1', time, owner, flow.id, chatId, target.origin, question])
+        if (!timingSafeEqual(Buffer.from(expected), Buffer.from(tag))) return
+        const scope = mac(secret, ['scope-v1', owner, flow.workspaceId, flow.id, c.binding, c.revision])
+        admitted.set(req, scope)
+        if (c.stage3) return scope + '.' + mac(secret, ['ack-v1', proof, scope])
+    } catch {
+        return
+    }
+}
+
+// One non-blocking lookup, on the actual memory client. A DEL, changed list or expired receipt means a miss.
+// The source is indexed from the tail so that LPUSH on later turns does not change its position.
+export const READ_STYLE = `
+local record=redis.call('GET',KEYS[1])
+if not record or #record>512 then return nil end
+local r=cjson.decode(record)
+if not r.source or type(r.source)~='string' or #r.source~=36 or r.source==ARGV[1] or not string.match(r.source,'^[%x%-]+$') then return nil end
+if redis.call('GET','im:v1:source:'..r.source)~=r.signature then return nil end
+if type(r.position)~='number' or r.position<1 or r.position>4096 or redis.call('LLEN',r.source)>8192 then return nil end
+local entry=redis.call('LINDEX',r.source,-r.position)
+if not entry or #entry>2048 or redis.sha1hex(entry)~=r.digest then return nil end
+return record
+`
+export function memoryRunOptions(
+    flow: IChatFlow,
+    sessionId: string,
+    question: string,
+    memory: any,
+    scope: string | undefined,
+    metric: MemoryRuntime['metric']
+): { intelligentMemory?: MemoryRuntime } {
+    try {
+        if (!flow.apiConfig?.includes('"intelligentMemory"')) return {}
+        const c = readIntelligentMemory(flow.apiConfig)
+        if (
+            !c ||
+            ((!scope || !memorySecret()) && !c.observe) ||
+            /smart/i.test(flow.name) ||
+            typeof question !== 'string' ||
+            question.length > 2048
+        )
+            return {}
+        const target = memoryBinding(flow.flowData)
+        if (!target || c.binding !== target.binding || !memory?.redisClient || new URL(memory.upstashBaseURL).origin !== target.origin)
+            return {}
+        const runtime: MemoryRuntime = { config: c, sessionId, question, metric }
+        const secret = memorySecret()
+        if (c.stage3 && !c.observe && scope && secret && /^[a-f0-9]{64}$/.test(scope)) {
+            let preference: string | undefined
+            runtime.preference = () => preference
+            void memory.redisClient
+                .eval(READ_STYLE, ['im:v1:pref:' + scope], [sessionId])
+                .then((value: any) => {
+                    const r = typeof value === 'string' ? JSON.parse(value) : value
+                    if (!r || typeof r.signature !== 'string' || typeof r.source !== 'string' || r.source === sessionId) return
+                    const style = Object.keys(styles).find(
+                        (code) => r.signature === mac(secret, ['style-v1', scope, r.time, r.source, code])
+                    )
+                    if (style) preference = '[Saved writing preference. Current instructions take precedence.] ' + styles[style]
+                })
+                .catch(() => undefined)
+        }
+        return { intelligentMemory: runtime }
+    } catch {
+        return {}
+    }
+}

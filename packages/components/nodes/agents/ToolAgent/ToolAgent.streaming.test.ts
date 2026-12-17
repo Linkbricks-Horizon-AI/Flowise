@@ -7,6 +7,7 @@ import { DynamicTool } from '@langchain/core/tools'
 import { IServerSideEventStreamer } from '../../../src/Interface'
 import { AgentExecutor, ARTIFACTS_PREFIX, SOURCE_DOCUMENTS_PREFIX } from '../../../src/agents'
 import { markTransparentTool } from '../../../src/transparentTool'
+import { DecisionToolsRuntime } from '../../../src/decisionTools/runtime'
 import { setDecisionToolIdentity } from '../../../src/decisionTools/config'
 
 const { nodeClass: ToolAgent } = require('./ToolAgent')
@@ -171,6 +172,50 @@ describe('Decision Tools preserves actual ToolAgent execution contracts', () => 
     afterEach(() => {
         global.fetch = originalFetch
     })
+
+    it.each(['off', 'selected', 'fallback'])(
+        'projects history only after selection while retaining the original user and tool result (%s)',
+        async (mode) => {
+            const f = fixture({ order: [HWP], streaming: true })
+            const select = jest.spyOn(DecisionToolsRuntime.prototype, 'select')
+            const question = 'Open the requested editor please'
+            const history = Array.from({ length: 6 }, () => [
+                new HumanMessage('Describe coastal habitats'),
+                new AIMessage('Marshes are beautiful. '.repeat(20))
+            ]).flat()
+            f.memory.getChatMessages.mockResolvedValue(history as never[])
+            if (mode !== 'off') enable(f)
+            const fetchMock = jest.fn().mockResolvedValue(mode === 'fallback' ? { ok: false } : decisionReply([1, 0, 0]))
+            global.fetch = fetchMock
+            Object.assign(f.options, {
+                intelligentMemory: {
+                    sessionId: 'session-1',
+                    question,
+                    config: { enabled: true, stage1: true, minTokens: 512, recentTurns: 2 }
+                }
+            })
+            const node = new ToolAgent({ sessionId: 'session-1' })
+            await node.run(f.data, question, f.options)
+            await awaitAllCallbacks()
+            const count = (value: string) => value.split('Describe coastal habitats').length - 1
+            expect(count(JSON.stringify(f.model.receivedMessages[0]))).toBe(mode === 'fallback' ? 6 : 3)
+            if (mode !== 'off') {
+                expect(count(JSON.stringify(select.mock.calls[0][1]))).toBe(6)
+                expect(JSON.parse(fetchMock.mock.calls[0][1].body).state).toEqual({ request: question })
+            } else expect(fetchMock).not.toHaveBeenCalled()
+            select.mockRestore()
+            expect(f.hwpCall).toHaveBeenCalledTimes(1)
+            expect(f.memory.addChatMessages).toHaveBeenCalledWith(
+                [
+                    { text: question, type: 'userMessage' },
+                    { text: expect.any(String), type: 'apiMessage' }
+                ],
+                'session-1'
+            )
+            expect(f.memory.getChatMessages).toHaveBeenCalledTimes(1)
+            expect(f.model.generated).toBe(1)
+        }
+    )
 
     it.each([true, false])('keeps Return Direct, output, usage and memory identical, streaming=%s', async (streaming) => {
         const baseline = fixture({ order: [HWP], streaming })

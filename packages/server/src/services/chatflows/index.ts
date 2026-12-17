@@ -360,6 +360,7 @@ const saveChatflow = async (
     if (newChatFlow.apiConfig) {
         const config = parseApiConfig(newChatFlow.apiConfig)
         delete config.decisionTools
+        delete config.intelligentMemory
         newChatFlow.apiConfig = JSON.stringify(config)
     }
     validateChatflowType(newChatFlow.type)

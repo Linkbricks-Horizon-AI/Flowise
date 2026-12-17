@@ -19,13 +19,13 @@ export async function mutateApiConfig(
     dataSource: DataSource,
     id: string,
     workspaceId: string,
-    change: (current: Record<string, any>) => Record<string, any>
+    change: (current: Record<string, any>, row: ChatFlow) => Record<string, any>
 ): Promise<ChatFlow> {
     const repo = dataSource.getRepository(ChatFlow)
     for (let attempt = 0; attempt < 5; attempt++) {
         const row = await repo.findOneBy({ id, workspaceId })
         if (!row) throw new InternalFlowiseError(StatusCodes.NOT_FOUND, 'Chatflow not found')
-        const apiConfig = JSON.stringify(change(parseApiConfig(row.apiConfig)))
+        const apiConfig = JSON.stringify(change(parseApiConfig(row.apiConfig), row))
         const query = repo
             .createQueryBuilder()
             .update(ChatFlow)
@@ -90,6 +90,8 @@ export async function updateDecisionTools(dataSource: DataSource, id: string, wo
 
 export function preserveDecisionTools(current: Record<string, any>, incoming: Record<string, any>): Record<string, any> {
     const next = { ...incoming }
+    delete next.intelligentMemory
+    if (Object.prototype.hasOwnProperty.call(current, 'intelligentMemory')) next.intelligentMemory = current.intelligentMemory
     delete next.decisionTools
     if (Object.prototype.hasOwnProperty.call(current, 'decisionTools')) next.decisionTools = current.decisionTools
     return next

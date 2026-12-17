@@ -69,6 +69,8 @@ export class DecisionToolsRuntime {
     private spentMs = 0
     private evaluated = false
 
+    didFallback = false
+
     constructor(private readonly tools: any[], private readonly options: DecisionToolsOptions) {
         this.canonicalNames = tools.map(getDecisionToolName)
         try {
@@ -91,6 +93,7 @@ export class DecisionToolsRuntime {
             }
             if (tools.length === this.selected.size) this.full = true
         } catch {
+            this.didFallback = true
             this.full = true
         }
     }
@@ -104,6 +107,7 @@ export class DecisionToolsRuntime {
     }
 
     private fallback(reason: string): any[] {
+        this.didFallback = true
         this.full = true
         this.metric({ fallback: reason, selectedCount: this.tools.length, decisionMs: this.spentMs })
         return this.tools

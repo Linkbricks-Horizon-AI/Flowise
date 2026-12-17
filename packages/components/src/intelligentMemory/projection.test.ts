@@ -1,0 +1,116 @@
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages'
+import { createMemoryProjection, MemoryRuntime } from './projection'
+import { readIntelligentMemory } from './config'
+
+const question = 'Explain coastal wetlands'
+const config = {
+    version: 1 as const,
+    binding: 'a'.repeat(64),
+    enabled: true,
+    revision: 1,
+    stage1: true,
+    stage2: false,
+    stage3: false,
+    observe: false,
+    minTokens: 512,
+    recentTurns: 2
+}
+const runtime: MemoryRuntime = { config, question, sessionId: 'room' }
+const pair = () => [new HumanMessage('Explain coastal habitats'), new AIMessage('Salt marshes shelter small birds. '.repeat(12))]
+const raw = () => [new SystemMessage('system'), ...Array.from({ length: 6 }, pair).flat(), new HumanMessage(question)]
+const projection = (flags: Partial<typeof config> = {}) => createMemoryProjection({ ...runtime, config: { ...config, ...flags } })
+
+describe('request-local memory projection', () => {
+    it('defaults to OFF for malformed, disabled, missing, unknown or unbound config', () => {
+        for (const v of [
+            undefined,
+            '{',
+            {},
+            ...[
+                { enabled: false },
+                { enabled: 'false' },
+                { version: 2 },
+                { binding: null },
+                { recentTurns: 0 },
+                { minTokens: 1 },
+                { revision: 0 },
+                { stage1: false }
+            ].map((x) => ({ intelligentMemory: { ...config, ...x } }))
+        ])
+            expect(readIntelligentMemory(v)).toBeUndefined()
+        expect(readIntelligentMemory(JSON.stringify({ intelligentMemory: config }))).toEqual(config)
+    })
+    it('reduces old exact repeats only, preserving all recent turns, system and current prompt', () => {
+        const messages = raw()
+        const copy = JSON.stringify(messages)
+        const selected = projection()(messages)
+        expect(selected).toEqual([...messages.slice(0, 3), ...messages.slice(9)])
+        expect(JSON.stringify(messages)).toBe(copy)
+        expect(projection({ stage1: false })(messages)).toBe(messages)
+        expect(projection({ minTokens: 8192 })(messages)).toBe(messages)
+        expect(projection({ observe: true })(messages)).toBe(messages)
+    })
+    it('keeps the original for protected, malformed, multi-modal, incomplete or dependent turns', () => {
+        for (const prompt of ['앞에서 한 답변을 다시 말해줘', 'Continue previous response', '@vhwp']) {
+            const messages = [...raw().slice(0, -1), new HumanMessage(prompt)]
+            expect(createMemoryProjection({ ...runtime, question: prompt })(messages)).toBe(messages)
+        }
+        for (const message of [
+            new HumanMessage('Do not cancel my reservation'),
+            new HumanMessage('https://example.org'),
+            new HumanMessage('Protected 12345')
+        ]) {
+            const messages = raw().map((m, i) => (i % 2 === 1 && i < 10 ? message : m))
+            expect(projection()(messages)).toBe(messages)
+        }
+        const messages = raw()
+        messages[1] = new HumanMessage({ content: [{ type: 'text', text: 'attached' }] })
+        expect(projection()(messages)).toBe(messages)
+        expect(projection()(messages.slice(1))).toEqual(messages.slice(1))
+    })
+    it('extracts complete, relevant original sentences only and preserves the recent answers', () => {
+        const answer = [
+            'The marsh is beautiful.',
+            ...Array(8).fill('A migrating bird can spend its entire summer here among the reeds and tall grasses close to the water.'),
+            'These wetlands shelter fish.',
+            'The estuary is quiet.'
+        ].join(' ')
+        const messages = raw()
+        messages[2] = new AIMessage(answer)
+        const out = projection({ stage1: false, stage2: true })(messages)
+        expect(out[1]).toBe(messages[1])
+        expect(out[2].content).toBe(
+            '[Excerpts from an earlier reply] The marsh is beautiful. … These wetlands shelter fish. … The estuary is quiet.'
+        )
+        expect(out.slice(3)).toEqual(messages.slice(3))
+        messages[2] = new AIMessage(answer + ' Keep 50% of the budget.')
+        expect(projection({ stage1: false, stage2: true })(messages)).toBe(messages)
+    })
+    it('uses one snapshot even if a preference arrives late, and stops on changed history', () => {
+        let pref: string | undefined
+        const project = createMemoryProjection({ ...runtime, config: { ...config, stage3: true }, preference: () => pref })
+        const messages = raw()
+        const candidate = project(messages)
+        pref = 'late'
+        const scratch = [
+            new AIMessage({ content: '', tool_calls: [{ name: 'lookup', args: {}, id: 'x' }] }),
+            new ToolMessage({ content: 'value', tool_call_id: 'x' })
+        ]
+        expect(project([...messages, ...scratch])).toEqual([...candidate, ...scratch])
+        const changed = raw()
+        changed[1] = new HumanMessage('a different message')
+        expect(project(changed)).toBe(changed)
+        expect(project(messages)).toBe(messages)
+    })
+    it('can use a preference alone without replacing the current instruction', () => {
+        const preference = jest.fn(() => 'Prefer concise answers.')
+        const project = (q: string) =>
+            createMemoryProjection({ ...runtime, question: q, config: { ...config, stage1: false, stage3: true }, preference })
+        const short = [new SystemMessage('prompt'), new HumanMessage(question)]
+        expect(project(question)(short).map((m) => m.content)).toEqual(['prompt', 'Prefer concise answers.', question])
+        const q = 'Explain in detail please'
+        const override = [short[0], new HumanMessage(q)]
+        expect(project(q)(override)).toBe(override)
+        expect(preference).toHaveBeenCalledTimes(1)
+    })
+})
