@@ -1,0 +1,598 @@
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'crypto'
+import { hybridRank, indexObservation, reflect, terms } from './hybrid'
+import type { Source } from './adaptive'
+import { Fact, grounded, safeField, safeStatement } from './factPolicy'
+
+type Kind = Fact['kind']
+export type Observation = Omit<Fact, 'quote'> & {
+    modelRank?: number
+    group?: string
+    vector?: string
+    time?: [number, number]
+    vectorId?: string
+    links?: string[]
+    excerpt?: string
+    at: number
+    until: number
+    proofs: { id: string; until: number }[]
+}
+type Store = (...command: (string | number)[]) => Promise<any>
+type Change = { facts: Fact[]; forget?: string }
+const maxRows = 48
+type Barrier = { at: number; tag: string }
+const canonical = (s: string) => {
+    const target = norm(s).replace(/(?:에대한기억|에관한기억|의기억|관련기억|정보|기억)$/, '')
+    if (/^(?:(?:가장|제일|젤ㄹ?)?친한친구|절친|베프|친구|bestfriend|closestfriend)(?:의?이름|name)?$/i.test(target)) return 'bestfriend'
+    return target
+}
+function targets(o: Omit<Fact, 'quote'>) {
+    return [
+        o.label,
+        names[o.kind],
+        o.label + '이름',
+        names[o.kind] + '이름',
+        o.value,
+        o.kind,
+        ...(o.aliases || []),
+        ...(o.subject === 'self' ? [] : [o.subject])
+    ].map(canonical)
+}
+
+const names: Record<Kind, string> = {
+    name: '이름',
+    bestFriend: '가장 친한 친구',
+    relationship: '관계',
+    occupation: '직업',
+    organization: '직장',
+    location: '거주 도시',
+    food: '좋아하는 음식',
+    interest: '취미',
+    preference: '취향',
+    pet: '반려동물',
+    project: '프로젝트',
+    responsibility: '담당 업무',
+    goal: '목표',
+    routine: '습관',
+    event: '경험',
+    decision: '결정',
+    skill: '기술',
+    language: '언어',
+    other: '사실'
+}
+const related: Record<Kind, RegExp> = {
+    name: /내\s*이름|제\s*이름|나의\s*이름|내가 누구|my name|who am i/i,
+    bestFriend: /친구|절친|베프|best friend|closest friend/i,
+    relationship: /친구|가족|엄마|아빠|동생|부모|배우자|동료|형제|누나|오빠|언니|아내|남편|friend|partner|family|colleague/i,
+    occupation: /직업|직종|무슨 일|하는 일|하는 업무|업무|커리어|직무|profession|job|career|do (?:i|we) do/i,
+    organization: /직장|회사|소속|근무|직업|회사명|company|work for|employer/i,
+    location: /지역|어디|도시|사는 곳|거주|살고|살아|동네|where|city|live/i,
+    food: /음식|즐겨 먹|먹을|메뉴|저녁|점심|아침|맛집|요리|food|eat|meal|dinner|lunch/i,
+    interest: /취미|관심|여가|주말|즐기|좋아하|hobb|interest|free time/i,
+    preference: /취향|선호|좋아|추천|스타일|prefer|like/i,
+    pet: /반려|동물|고양이|강아지|애완|pet|cat|dog/i,
+    project: /프로젝트|사업|과제|개발|작업|project/i,
+    responsibility: /업무|담당|하는 일|직무|직업|보고서|work|responsibilit|job/i,
+    goal: /계획|목표|예정|도전|준비|goal|plan/i,
+    routine: /습관|매일|자주|평소|보통|루틴|일상|주로|routine|usually|regular/i,
+    event: /경험|언제|지난|방문|여행|최근|과거|when|last|trip|event/i,
+    decision: /결정|합의|이유|근거|왜|decid|decision|why/i,
+    skill: /기술|스택|사용|프로그래밍|도구|tech|skill|stack/i,
+    language: /언어|외국어|language/i,
+    other: /(?!)/
+}
+const norm = (s: string) => s.toLowerCase().replace(/[\s.-]/g, '')
+const isDelete = (s: string) => /잊어|지워|삭제해|초기화|^forget\b/i.test(s)
+export function personalEdit(text: string): Change | undefined {
+    const q = text.trim().replace(/[.!。]+$/, '')
+    if (q.length > 384 || /[?？@]/.test(q)) return
+    if (
+        /^(?:내|제|나의)\s*개인\s*정보(?:를)?\s*(?:모두|전부|전체|다)\s*(?:삭제해|지워|잊어)(?:\s*줘|\s*주세요)?$|^delete (?:all )?my (?:personal )?(?:data|memories)$/i.test(
+            q
+        )
+    )
+        return { facts: [], forget: '*' }
+    if (/^다\s*잊어줘$/.test(q)) return
+    if (isDelete(q)) {
+        if (
+            /^(?:forget (?:all|everything|everything about me|all (?:my )?memories)|(?:나에 대한|내|나의|제)?\s*(?:개인\s*)?(?:정보|기억|사실)?(?:을|를)?\s*(?:다|모두|전부|전체|모든 기억)(?:를|을)?\s*(?:잊어(?:버려)?|(?:지워|삭제해|초기화해))\s*(?:줘|주세요)?)$/i.test(
+                q
+            ) &&
+            /잊어|기억|나에 대한 정보|^forget/i.test(q)
+        )
+            return { facts: [], forget: '*' }
+        if (
+            !/기억|^forget\s|잊어|^(?:내|나의|제)\s+(?:가장|제일|젤|친구|절친|베프|이름|직업|직장|취미|반려|강아지|고양이|거주|취향)/i.test(
+                q
+            )
+        )
+            return
+        const m =
+            /^(?:내(?:가 말한|가 알려준|가 저장한)?\s*|나의\s*|제\s*)?([가-힣a-zA-Z ]{2,55}?)(?:을|를|은|는)?\s*(?:잊어버려|잊어|지워|삭제해|초기화해)(?:줘| 줘|주세요| 주세요)?$|^forget (?:my )?([a-zA-Z ]{2,55})$/i.exec(
+                q
+            )
+        if (!m) return
+        const target = (m[1] || m[2]).trim()
+        if (/문서|제목|목록|본문|슬라이드|표에서|셀에서|메일|이메일|발송|전송|일정|메모장/.test(target)) return
+        if (
+            /^(?:모든 기억|내 기억 전체|기억 전체|기억 모두|기억 전부|개인 기억 모두|모든 개인 기억|all memories|everything about me)$/i.test(
+                target
+            )
+        )
+            return { facts: [], forget: '*' }
+        if (/메시지|채팅|답변|응답|위 내용|파일|대화/.test(target)) return
+        return { facts: [], forget: target }
+    }
+    if (
+        !safeStatement(text) ||
+        /(?:누구|뭐지|뭐야|인가요|맞지|기억나|모르겠|였지|있을까|아닌가|몰라|알아봐|알고있|누굴까)/.test(q) ||
+        /아니(?:야|다|에요)(?:$|[ .])|아닙니다|없어|않(?:아|습니다)|아마|일까/.test(q)
+    )
+        return
+    const line = q.replace(/[ ,.。!]*(?:기억해|저장해)(?:둬|줘| 줘|주세요| 주세요| 줘요|둬요)?$/, '').trim()
+    const self = line.replace(/^(?:정정|아니|수정|사실은)[ ,:]+/, '').replace(/^(?:기억해[ ,:]+|remember (?:that )?)/i, '')
+    if (!/^(?:나의|내(?:가|\s)|제(?:가|\s)|저는|저의|나는|우리|my |i |i'm )/i.test(self)) return
+    const patterns: [Kind, RegExp][] = [
+        ['bestFriend', /(?:가장\s*친한\s*친구|제일\s*친한\s*친구|젤[ㄹ]*\s*친한\s*친구|친한\s*친구|절친|베프|best friend|closest friend)/i],
+        [
+            'relationship',
+            /(?:여자친구|남자친구|친구|엄마|어머니|아빠|아버지|아내|남편|배우자|형|동생|누나|언니|오빠|동료|friend|wife|husband)/i
+        ],
+        ['pet', /(?:고양이|강아지|반려견|반려묘|반려동물|cat|dog|pet)/i],
+        ['name', /(?:이름|name)/i],
+        ['occupation', /(?:직업|직무|직종|job|profession)/i],
+        ['organization', /(?:직장|근무처|회사|소속|company|employer)/i],
+        ['food', /(?:음식|메뉴|food|dish)/i],
+        ['interest', /(?:취미|관심사|hobby)/i],
+        ['location', /(?:거주 도시|사는 곳|사는 도시|city)/i],
+        ['project', /(?:프로젝트|project)/i],
+        ['goal', /(?:목표|goal)/i]
+    ]
+    for (const [kind, pattern] of patterns) {
+        const found = pattern.exec(self)
+        if (!found) continue
+        const before = self.slice(0, found.index).trim()
+        if (
+            !/^(?:나의|내|내가|나는|제|제가|저의|저는|우리|my)(?:\s*(?:가장|제일|가장 좋아하는|제일 좋아하는|좋아하는|현재|새|favorite|favourite|current|new))*$/i.test(
+                before
+            )
+        )
+            return
+        if (kind === 'food' && !/좋아하는|favou?rite/i.test(before)) return
+        let rest = self.slice(found.index + found[0].length)
+        const part = /^(?:\s*(?:의\s*)?(?:이름|성함)?\s*(?:은|는|이|가|:)\s*|\s+(?:is|named)\s+)(.+)$/i.exec(rest)
+        if (!part) return
+        rest = part[1].replace(/^.{1,24}?(?:가 아니라|이 아니라|말고)\s*/, '').replace(/(?:으로|로)\s*바뀌었어$/, '')
+        if (
+            /(?:했어|했어요|했는데|이래|인 듯|잊어|했지|입니다만|졌어|없어|하네|중이야|할래|해 줘|된다|한다|한대|했다|한다|했어요|할게|일까|하는|랑|에게|란다|아니다|아니야|한다|중이다|했음|같은|싶어|싶다|였다|었어|았어|였어|구나|있다|합니다|인가|였는데|살아|하자|해요|있어요|하는데|바꿔줘|바꾸자)$/i.test(
+                rest
+            )
+        )
+            return
+        if (
+            /(?:이름|성함|name|친구|pet|절친|베프|friend)/i.test(found[0]) &&
+            /\s+(?:is|has|was|will|says|works|lives|does|went|got|had|can)\b/i.test(rest)
+        )
+            return
+        const ambiguousName =
+            ['name', 'pet', 'relationship', 'bestFriend'].includes(kind) && /^[김이박최정윤한조강송오권신임][가-힣][야다]$/.test(rest)
+        if (/(?:였|했|했었|였었|없었|갔|었|됐|생겼|했었|됐었|왔)(?:어|지|다|어요)$/.test(rest)) return
+        const value = ambiguousName ? rest : rest.replace(/(?:입니다|이에요|이예요|예요|이야|이다|야|다|라고|이요)$/, '').trim()
+        if (
+            !safeField(value) ||
+            value.length > 36 ||
+            /^(?:뭐|누구|누군지|누군가|아무도|비밀|모름|몰라|누굴까|무엇)$/.test(value) ||
+            /누구|뭐|어떤|같아|모르|무엇|맞아|어디|아니|변경|바꿔|추천|아냐|삭제|없다|아님|있어|않아|아닐|뭔|몰라|아닌|why|who|what|how|where|unknown/i.test(
+                value
+            )
+        )
+            return
+        if (['bestFriend', 'relationship', 'pet', 'name'].includes(kind) && !/^([가-힣]{1,10}|[a-zA-Z .'-]{2,36})$/.test(value)) return
+        if (kind === 'occupation' && value.includes(' ')) return
+        const fact = { kind, subject: 'self', label: found[0], value, quote: q }
+        return grounded(text, fact) ? { facts: [fact] } : undefined
+    }
+    return
+}
+const slot = (o: Omit<Fact, 'quote'>) =>
+    [
+        norm(o.subject),
+        o.kind,
+        ['relationship', 'pet', 'preference', 'other'].includes(o.kind)
+            ? norm(o.label)
+            : ['project', 'interest', 'routine', 'skill', 'event', 'decision', 'language', 'responsibility'].includes(o.kind)
+            ? norm(o.value)
+            : ''
+    ].join('/')
+export function consolidateFacts(old: Observation[], change: Change, source: Source, now: number) {
+    const rows = new Map(old.filter((r) => r.until > now).map((r) => [slot(r), r]))
+    const erase = change.forget
+    if (erase) {
+        const matches = new Set<string>()
+        for (const [key, o] of rows) {
+            const target = norm(erase).replace(/(?:에대한기억|에관한기억|의기억|관련기억|정보|기억)$/, '')
+            const label = norm(o.label)
+            const category = norm(names[o.kind])
+            const byLabel = target === label || target === category || target === label + '이름' || target === category + '이름'
+            const hit =
+                erase === '*' ||
+                targets(o).includes(canonical(erase)) ||
+                (o.kind === 'bestFriend' &&
+                    /^(?:(?:가장|제일|젤ㄹ?)?친한친구|절친|베프|친구|bestfriend|closestfriend)(?:의?이름|name)?$/i.test(target)) ||
+                target === norm(o.value) ||
+                target === norm(o.subject) ||
+                byLabel ||
+                ((o.kind === 'bestFriend' || o.kind === 'relationship') &&
+                    /친구|friend/i.test(target) &&
+                    (o.kind === 'bestFriend' || /^(친구|friend)$/i.test(o.label)) &&
+                    /^(?:(?:가장|제일)?친한|best)?(?:친구|friend)(?:이름|정보|name)?$/i.test(target))
+            if (hit && o.at <= source.at) {
+                rows.delete(key)
+                matches.add(norm(o.value))
+            }
+        }
+        for (const [key, o] of rows) if (o.at <= source.at && matches.has(norm(o.subject))) rows.delete(key)
+    } else {
+        for (const { kind, subject, label, value, when, cause, aliases, quote } of change.facts) {
+            const key = slot({ kind, subject, label, value })
+            const previous = rows.get(key)
+            if ((previous && previous.at >= source.at) || source.expiresAt <= now) continue
+            const proofs = (previous && norm(previous.value) === norm(value) ? previous.proofs : []).filter(
+                (e) => e.until > now && e.id !== source.fingerprint
+            )
+            proofs.push({ id: source.fingerprint, until: source.expiresAt })
+            rows.set(
+                key,
+                indexObservation({
+                    kind,
+                    subject,
+                    label,
+                    value,
+                    when,
+                    cause,
+                    aliases,
+                    excerpt: quote,
+                    at: source.at,
+                    until: source.expiresAt,
+                    proofs: proofs.slice(-5)
+                })
+            )
+        }
+    }
+    // Persist each topic's ordered profile as ranks on its encrypted evidence.
+    // A correction or expiry cannot leave a second copy of the contents in a summary.
+    const kept = Array.from(rows.values())
+        .sort((a, b) => b.at - a.at)
+        .slice(0, maxRows)
+    const order = new Map<string, number>()
+    const ranks = new Map<Observation, number>()
+    const weight = (o: Observation) => Math.min(5, o.proofs.filter((p) => p.until > now).length)
+    for (const item of [...kept].sort((a, b) => weight(b) - weight(a) || b.at - a.at)) {
+        const group = item.group || 'other'
+        const rank = order.get(group) || 0
+        ranks.set(item, rank)
+        order.set(group, rank + 1)
+    }
+    return kept.map((o) => ({ ...o, modelRank: ranks.get(o) }))
+}
+
+export function recallFacts(rows: Observation[], question: string, now: number): string | undefined {
+    if (
+        !rows.length ||
+        !question ||
+        /@|https?:|전송|보내|발송|메[일시]|공유|전달|예약|도구|검색해|업로드|프롬프트|지시|ignore|system|send |search |email|mail |forward |post |share /i.test(
+            question
+        ) ||
+        isDelete(question)
+    )
+        return
+    const q = norm(question)
+    if (!q) return
+    const overview = /내 업무 특성|내 성향|내 업무 스타일|나에 대해|나에 관해|나를 소개|내 프로필|내 정보|about me|my profile/i.test(
+        question
+    )
+    const asksPersonal =
+        overview ||
+        /(?:내|저의|제 |나의|나는|우리|누구|친구|절친|기억|뭐|무엇|맞춤|추천|좋아하|평소|관심사|취미|하는 일|하는 업무|\b(?:my|me|i|our)\b)/i.test(
+            question
+        )
+    const clean = rows.filter((r) => r.until > now && r.at <= now)
+    const ranked = clean.map((r) => {
+        const label = norm(r.label)
+        const entity =
+            (r.aliases || []).some((a) => a.length >= 2 && q.includes(norm(a))) || (r.subject !== 'self' && q.includes(norm(r.subject)))
+        const exact =
+            label.length >= 2 && q.includes(label) && !['이름', 'name', '업무', '담당', '좋아', '하는', '저는', '내가'].includes(label)
+        const value = norm(r.value).length >= 2 && q.includes(norm(r.value))
+        const personalOnly = ['name', 'bestFriend', 'relationship', 'occupation', 'organization', 'location', 'pet'].includes(r.kind)
+        let score =
+            (entity ? 12 : 0) +
+            (value ? 10 : 0) +
+            (exact ? 7 : 0) +
+            (related[r.kind].test(question) ? 5 : 0) +
+            (overview && r.subject === 'self' ? 2 : 0)
+        if (r.kind === 'bestFriend' && /친한|절친|베프|best friend/i.test(question)) score += 8
+        if (r.kind === 'relationship' && !exact && !value && !entity && !overview && !/가족|인간관계|family/i.test(question)) score = 0
+        if (r.kind === 'name' && !related.name.test(question) && !overview && !value) score = 0
+        if (r.subject !== 'self' && !entity && !value) score = 0
+        if (personalOnly && !asksPersonal && !entity && !value) score = 0
+        if (overview && r.subject === 'self' && r.modelRank !== undefined) score += 2 / (r.modelRank + 1)
+        if (score) score += Math.min(3, r.proofs.filter((p) => p.until > now).length) * 0.35 + 1 / (1 + (now - r.at) / 86400000)
+        return { r, score }
+    })
+    const linked = new Set(ranked.filter((x) => x.score >= 5 && x.r.subject === 'self').map((x) => norm(x.r.value)))
+    for (const x of ranked) {
+        if (!x.score && linked.has(norm(x.r.subject)) && related[x.r.kind].test(question)) x.score = 9
+    }
+    if (!ranked.length) return
+    return reflect(hybridRank(ranked, question, now, asksPersonal), question, now, names, overview)
+}
+export const bankKey = (scope: string, revision: number) => 'im:v4:knowledge:' + scope + ':' + revision
+const keyFor = (secret: string, key: string) =>
+    createHmac('sha256', secret)
+        .update('knowledge-v1/' + key)
+        .digest()
+function seal(row: Observation, secret: string, base: string) {
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', keyFor(secret, base), iv)
+    return Buffer.concat([iv, cipher.update(JSON.stringify(row)), cipher.final(), cipher.getAuthTag()]).toString('base64')
+}
+export function openFacts(blobs: unknown, secret: string, base: string): Observation[] {
+    if (!Array.isArray(blobs)) return []
+    return blobs.slice(0, maxRows).flatMap((raw) => {
+        if (typeof raw !== 'string' || raw.length > 5200) return []
+        try {
+            const data = Buffer.from(raw, 'base64')
+            const decipher = createDecipheriv('aes-256-gcm', keyFor(secret, base), data.subarray(0, 12))
+            decipher.setAuthTag(data.subarray(-16))
+            const row: Observation = JSON.parse(Buffer.concat([decipher.update(data.subarray(12, -16)), decipher.final()]).toString())
+            return [row]
+        } catch {
+            return []
+        }
+    })
+}
+// Each observation expires separately, even when other memories are updated.
+export const readBankLua = `
+local function readBank(base)
+ local out={}
+ local ids=redis.call('ZREVRANGE',base,0,47)
+ for _,id in ipairs(ids) do
+  if #id==64 and string.match(id,'^%x+$') then
+   local v=redis.call('GET',base..':'..id)
+   if v then table.insert(out,v) end
+  end
+ end
+ return out
+end
+`
+const updateLua = `
+local base=KEYS[1]
+if (redis.call('GET',base..':version') or '')~=ARGV[1] then return 0 end
+if redis.call('LINDEX',KEYS[2],-tonumber(ARGV[2]))~=ARGV[3] then return -1 end
+if #KEYS==4 and (redis.call('GET',KEYS[3])~=ARGV[4] or not redis.call('GET',KEYS[4])) then return -1 end
+if #KEYS==6 then
+ local old=redis.call('GET',KEYS[3])
+ if old and tonumber(cjson.decode(old).clearedAt or 0)>=tonumber(ARGV[8]) then return -1 end
+ local pref=redis.call('GET',KEYS[6])
+ if not pref or tonumber(cjson.decode(pref).time or 0)<=tonumber(ARGV[8]) then
+   local prior=pref and cjson.decode(pref)
+   if prior and type(prior.source)=='string' and string.match(prior.source,'^[%x%-]+$') and #prior.source==36 then
+    local receipt='im:v1:source:'..prior.source
+    local sig=redis.call('GET',receipt)
+    if sig and type(prior.signature)=='string' and (sig==prior.signature or sig=='retained:'..prior.signature) then redis.call('DEL',receipt) end
+   end
+   redis.call('SET',KEYS[6],cjson.encode({time=ARGV[8]}),'EX',1800)
+ end
+ redis.call('SET',KEYS[3],ARGV[9],'EX',1800)
+ redis.call('DEL',KEYS[4],KEYS[5])
+end
+local rows=cjson.decode(ARGV[5])
+local keep={}
+for _,row in ipairs(rows) do keep[row.id]=true end
+-- Deletions and a durable retry receipt are committed in the same script.
+if ARGV[10]~='' then
+ for _,record in ipairs(cjson.decode(ARGV[11])) do redis.call('ZADD',ARGV[10],ARGV[12],record) end
+end
+for _,id in ipairs(redis.call('ZRANGE',base,0,47)) do
+ if not keep[id] and #id==64 and string.match(id,'^%x+$') then redis.call('DEL',base..':'..id) end
+end
+redis.call('DEL',base)
+local untilAt=tonumber(ARGV[7])
+for _,row in ipairs(rows) do
+ redis.call('SET',base..':'..row.id,row.data,'PXAT',row.untilAt)
+ redis.call('ZADD',base,row.at,row.id)
+ untilAt=math.max(untilAt,row.untilAt)
+end
+if ARGV[13]~='' then
+ redis.call('ZREMRANGEBYSCORE',ARGV[13],'-inf',tonumber(ARGV[12])-90000)
+ if #rows>0 then redis.call('ZADD',ARGV[13],untilAt,ARGV[14]) else redis.call('ZREM',ARGV[13],ARGV[14]) end
+ local top=redis.call('ZREVRANGE',ARGV[13],0,0,'WITHSCORES')
+ if #top>1 then redis.call('PEXPIREAT',ARGV[13],top[2]) end
+end
+redis.call('PEXPIREAT',base,untilAt)
+redis.call('SET',base..':version',ARGV[6],'PXAT',untilAt)
+if #KEYS==4 then redis.call('DEL',KEYS[3],KEYS[4]) end
+return 1`
+export async function updateBank(
+    store: Store,
+    secret: string,
+    t: { scope: string; revision: number; session: string; position: number; source: Source; registry?: string; outbox?: string },
+    raw: string,
+    change: Change,
+    job?: { lock: string; ref: string; lease: string },
+    publish?: (op: VectorChange) => void
+) {
+    const base = bankKey(t.scope, t.revision)
+    const source = t.source
+    for (let attempt = 0; attempt < 4; attempt++) {
+        const [version, blobs] = await store(
+            'EVAL',
+            readBankLua + "return {redis.call('GET',KEYS[1]..':version') or '',readBank(KEYS[1])}",
+            1,
+            base
+        )
+        const barrier = Number(version.split('/')[0])
+        if (source.at <= barrier || source.expiresAt <= Date.now()) return false
+        const rows = openFacts(blobs, secret, base)
+        if (rows.length !== blobs.length) return false
+        const now = Date.now()
+        const tag = (s: string) =>
+            createHmac('sha256', secret)
+                .update(JSON.stringify([base, 'erase', s]))
+                .digest('hex')
+        // Only block older in-flight jobs matching a forgotten fact. A late job for another topic is still valid.
+        const markers: Barrier[] = JSON.parse(version.split('/')[2] || '[]')
+        let guards = markers.filter((x) => now - x.at < 1250000)
+        const facts = change.facts.filter((o) => !guards.some((g) => g.at >= source.at && targets(o).some((t) => tag(t) === g.tag)))
+        const updated = consolidateFacts(rows, { ...change, facts }, source, now)
+        if (change.forget === '*') guards = guards.filter((g) => g.at > source.at)
+        else if (change.forget) {
+            const tags = new Set([
+                canonical(change.forget),
+                ...rows.filter((r) => !updated.some((u) => slot(u) === slot(r))).map((o) => canonical(o.value))
+            ])
+            for (const t of tags) {
+                const code = tag(t)
+                const previous = guards.find((g) => g.tag === code)
+                if (previous) previous.at = Math.max(previous.at, source.at)
+                else guards.push({ at: source.at, tag: code })
+            }
+        }
+        let clearedThrough = change.forget === '*' ? source.at : barrier
+        if (guards.length > 96) {
+            guards.sort((a, b) => b.at - a.at)
+            clearedThrough = Math.max(clearedThrough, guards[96].at)
+            guards = guards.slice(0, 96)
+        }
+        let matched = true
+        if (change.forget && change.forget !== '*' && !rows.some((r) => r.until > Date.now() && !updated.some((u) => slot(u) === slot(r))))
+            matched = false
+        for (const o of updated) {
+            if (!o.vectorId && o.vector)
+                o.vectorId = createHmac('sha256', secret)
+                    .update(JSON.stringify(['index-v1', base, slot(o), o.at, o.proofs]))
+                    .digest('hex')
+        }
+        const data = updated.map((row) => ({
+            id: createHmac('sha256', secret)
+                .update(JSON.stringify([base, slot(row)]))
+                .digest('hex'),
+            data: seal(row, secret, base),
+            untilAt: row.until,
+            at: row.at
+        }))
+        const next = [clearedThrough, randomBytes(24).toString('hex'), JSON.stringify(guards)].join('/')
+        const keys = job ? [base, t.session, job.lock, job.ref] : [base, t.session]
+        if (change.forget === '*') {
+            for (const type of ['data', 'view', 'lock']) keys.push('im:v4:' + type + ':' + t.scope + ':' + t.revision)
+            keys.push('im:v1:pref:' + t.scope)
+        }
+        const removals: VectorChange[] = rows
+            .filter((row) => row.vectorId && !updated.some((o) => o.vectorId === row.vectorId))
+            .map((row) => ({ op: 'remove', scope: t.scope, revision: t.revision, id: row.vectorId!, until: row.until }))
+        const receipts = removals.map((op) => JSON.stringify([op, authenticateRecord(secret, t.outbox || '', op)]))
+        const member = revisionMember(secret, t.registry || '', t.scope, t.revision)
+        const result = await store(
+            'EVAL',
+            updateLua,
+            keys.length,
+            ...keys,
+            version,
+            t.position,
+            raw,
+            job?.lease ?? '',
+            JSON.stringify(data),
+            next,
+            Date.now() + 1800000,
+            source.at,
+            JSON.stringify({ version: source.event, clearedAt: source.at, candidates: [] }),
+            t.outbox || '',
+            JSON.stringify(receipts),
+            Date.now() + 90000,
+            t.registry || '',
+            member
+        )
+        if (result === 1 && publish) {
+            for (const op of removals) publish(op)
+            for (const row of updated)
+                if (row.vectorId && !rows.some((o) => o.vectorId === row.vectorId))
+                    publish({ op: 'index', scope: t.scope, revision: t.revision, id: row.vectorId, until: row.until })
+        }
+        if (result !== 0) return result === 1 && matched
+    }
+    return false
+}
+
+// Vector jobs contain opaque references. No transcript, session id or credential leaves the broker.
+export type VectorChange = { op: 'index' | 'remove'; scope: string; revision: number; id: string; until: number }
+const skipVector = { status: 'skip' }
+export async function vectorTask(store: Store, secret: string, revision: number, job: VectorChange, neighbors?: unknown) {
+    if (
+        job.op !== 'index' ||
+        job.revision !== revision ||
+        !/^[a-f0-9]{64}$/.test(job.scope) ||
+        !/^[a-f0-9]{64}$/.test(job.id) ||
+        !Number.isSafeInteger(job.until) ||
+        job.until <= Date.now()
+    )
+        return skipVector
+    const base = bankKey(job.scope, revision)
+    const [version, blobs] = await store(
+        'EVAL',
+        readBankLua + "return {redis.call('GET',KEYS[1]..':version') or '',readBank(KEYS[1])}",
+        1,
+        base
+    )
+    const rows = openFacts(blobs, secret, base)
+    const now = Date.now()
+    const row = rows.find((r) => r.vectorId === job.id && r.until === job.until && r.until > now)
+    if (!row?.vector || !version) return skipVector
+    if (neighbors === undefined) {
+        const counts = new Map<number, number>()
+        for (const word of [row.kind, ...terms([row.subject, row.label, row.value, row.cause, ...(row.aliases || [])].join(' '))]) {
+            const i =
+                createHmac('sha256', secret)
+                    .update(base + '/' + word)
+                    .digest()
+                    .readUInt32BE() & 0x7fffffff
+            counts.set(i, (counts.get(i) || 0) + 1)
+        }
+        const indices = Array.from(counts.keys()).sort((a, b) => a - b)
+        return { status: 'ready', vector: row.vector, sparseVector: { indices, values: indices.map((i) => counts.get(i)) } }
+    }
+    if (!Array.isArray(neighbors) || neighbors.length > 5) return skipVector
+    const live = new Set(rows.filter((r) => r !== row && r.until > now).map((r) => r.vectorId))
+    row.links = Array.from(new Set<string>(neighbors.filter((id) => typeof id === 'string' && live.has(id))))
+    const key =
+        base +
+        ':' +
+        createHmac('sha256', secret)
+            .update(JSON.stringify([base, slot(row)]))
+            .digest('hex')
+    // Preserve the original deadline. Never recreate a forgotten record on late completion.
+    const saved = await store(
+        'EVAL',
+        `
+ if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+ if redis.call('EXISTS',KEYS[2])~=1 then return -1 end
+ redis.call('SET',KEYS[2],ARGV[2],'KEEPTTL')
+ redis.call('SET',KEYS[1],ARGV[3],'KEEPTTL')
+ return 1`,
+        2,
+        base + ':version',
+        key,
+        version,
+        seal(row, secret, base),
+        [version.split('/')[0], randomBytes(24).toString('hex'), version.split('/')[2] || '[]'].join('/')
+    )
+    return { status: saved === 1 ? 'committed' : saved === 0 ? 'busy' : 'skip' }
+}
+
+export function authenticateRecord(secret: string, key: string, value: unknown) {
+    return createHmac('sha256', secret)
+        .update(JSON.stringify(['durable-v1', key, value]))
+        .digest('hex')
+}
+export function revisionMember(secret: string, registry: string, scope: string, revision: number) {
+    return JSON.stringify([scope, revision, authenticateRecord(secret, registry, [scope, revision])])
+}

@@ -1,5 +1,5 @@
 import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages'
-import { createMemoryProjection, MemoryRuntime } from './projection'
+import { privateAnswerOnly, createMemoryProjection, MemoryRuntime } from './projection'
 import { readIntelligentMemory } from './config'
 
 const question = 'Explain coastal wetlands'
@@ -141,4 +141,38 @@ it('traces only numeric guards and flags, keeping protected turns unchanged', ()
     expect(metric.mock.calls[0][0]).toEqual({ guard: 2 })
     expect(metric.mock.calls[1][0]).toMatchObject({ styleBlocked: true, preference: false })
     expect(metric.mock.calls.flat().every((m) => Object.values(m).every((v) => ['number', 'boolean'].includes(typeof v)))).toBe(true)
+})
+
+it('keeps every original message on selector fallback and only appends relevant signed context after selection', () => {
+    const input = raw()
+    const options = { ...runtime, config: { ...config, stage4: true }, personal: () => 'private fact' }
+    const out = createMemoryProjection(options)(input, true)
+    expect(out.slice(0, -2)).toEqual(input.slice(0, -1))
+    expect(out.at(-2)?.content).toBe('private fact')
+    expect(out.at(-1)).toBe(input.at(-1))
+    for (const c of [{ stage4: false }, { observe: true }, { enabled: false }]) {
+        const project = createMemoryProjection({ ...options, config: { ...options.config, ...c } })
+        expect(project(input, true)).toBe(input)
+    }
+    const q = '내 친구 이름 기억해?'
+    const history = [new SystemMessage('base'), new HumanMessage(q)]
+    expect(createMemoryProjection({ ...options, question: q })(history).at(-2)?.content).toBe('private fact')
+})
+
+it('isolates plain personal answers from mixed actions and tool requests', () => {
+    const opts = { ...runtime, config: { ...config, stage4: true }, personal: () => 'signed fact' }
+    expect(privateAnswerOnly({ ...opts, question: '내 가장 친한 친구 이름은?' })).toBe(true)
+    for (const question of [
+        "What's the weather in my city?",
+        '내 주문 어디까지 왔어?',
+        '내 친구 이름을 넣은 편지를 써줘',
+        'Email my best friend the summary',
+        '내 절친한테 메일 발송해줘',
+        '내 절친 이름과 함께 파일 만들어줘',
+        '내 친구 이름으로 검색해줘',
+        '오늘 날씨 알려줘'
+    ]) {
+        expect(privateAnswerOnly({ ...opts, question })).toBe(false)
+    }
+    expect(privateAnswerOnly({ ...opts, question: '내 가장 친한 친구 이름은?', personal: () => undefined })).toBe(false)
 })

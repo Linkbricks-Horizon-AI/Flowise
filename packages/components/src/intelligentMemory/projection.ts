@@ -7,6 +7,8 @@ export interface MemoryRuntime {
     sessionId: string
     preference?: () => string | undefined
     adaptive?: () => string | undefined
+    personal?: () => string | undefined
+    notice?: string
     metric?: (values: Record<string, number | boolean>) => void
 }
 
@@ -52,41 +54,79 @@ function sameHistory(a: BaseMessage[], b: BaseMessage[]) {
     return a.length === b.length && a.every((m, i) => isPlain(b[i], i) && m.content === b[i].content)
 }
 
+// This narrow route answers a direct, signed recall request without binding executable tools.
+// Mixed requests continue through the original tools with no injected personal facts.
+export function privateAnswerOnly(runtime?: MemoryRuntime): boolean {
+    if (!runtime?.config.enabled || !runtime.config.stage4 || runtime.config.observe || !runtime.personal) return false
+    if (runtime.notice || runtime.question.length > 150) return false
+    // A fallback exposes every tool. Only complete, single-purpose recall utterances qualify.
+    const q = runtime.question
+        .toLowerCase()
+        .replace(/[\s?.？!。]/g, '')
+        .replace(/(?:이름만말해줘|이름만알려줘|단서가없다면모름이라고해줘|간단히답해줘)$/, '')
+    const ko =
+        /^(?:나의|내가|내|저의|제가|제|우리)(?:말했던|알려준|담당하는|진행중인|담당중인|현재|가장좋아하는|좋아하는)?(?:가장친한친구|제일친한친구|젤ㄹ?친한친구|친한친구|절친|친구|베프|엄마|아빠|남편|아내|동생|강아지|고양이|반려견|반려묘|이름|직업|직장|하는일|담당업무|회사|사는곳|거주도시|프로젝트|음식|취미|목표|프로필|성향|취향)(?:의?이름)?(?:이|가|은|는)?(?:누구|누구야|누구지|누구였지|뭐야|뭐지|뭐였지|뭐니|무엇인가요|어디야|기억해|기억나|알려줘|말해줘|어떻게돼|어떻게되지)?$/
+    const en =
+        /^(?:whois|whatis|what's|who's|doyouremember)my(?:bestfriend|closestfriend|friend|wife|husband|dog|cat|name|job|profession|company|hobby|project|favoritefood|profile)(?:'sname|name)?$/
+    if (!ko.test(q) && !en.test(q)) return false
+    try {
+        return !!runtime.personal()
+    } catch {
+        return false
+    }
+}
+
 /** One projection per execution, never shared with the memory object, selector, scratchpad or history writer. */
 export function createMemoryProjection(runtime: MemoryRuntime) {
     let previous: BaseMessage[] | undefined
     let selected: BaseMessage[] | undefined
     let bypass = false
-    return (raw: BaseMessage[]): BaseMessage[] => {
+    return (raw: BaseMessage[], preserveHistory = false): BaseMessage[] => {
         try {
             const skip = (guard: number) => {
                 runtime.metric?.({ guard })
                 return raw
             }
-            if (bypass || raw.length > 96) return skip(1)
+            if (bypass) return skip(1)
             const { config: c, question } = runtime
             if (
                 !c.enabled ||
                 question.length > 2048 ||
-                question.trim().length < 5 ||
-                dependsOnHistory.test(question) ||
+                !question.trim() ||
                 /Attached Files|https?:|`|[<>{}[\]@#]/i.test(question) ||
                 raw.length < 2 ||
                 raw[0]._getType() !== 'system'
             )
                 return skip(2)
+            // On fallback or a history-dependent turn the selector still gets the full, original transcript.
+            // Add only signed personal context after selection, without modifying, summarizing or dropping any history.
+            const guarded = preserveHistory || raw.length > 96 || question.trim().length < 5 || dependsOnHistory.test(question)
+            if (guarded && (!c.stage4 || c.observe)) return skip(2)
             const end = raw.findIndex(
                 (m, i) => i > 0 && ((m._getType() !== 'human' && m._getType() !== 'ai') || (m as AIMessage).tool_calls?.length)
             )
             const boundary = (end === -1 ? raw.length : end) - 1
             if (
                 boundary < 1 ||
-                boundary > 65 ||
+                (!guarded && boundary > 65) ||
                 boundary % 2 !== 1 ||
                 raw[boundary]._getType() !== 'human' ||
                 raw[boundary].content !== question
             )
                 return skip(3)
+            if (guarded) {
+                const personal = runtime.personal?.()
+                const inferred =
+                    !explicitStyle.test(question) &&
+                    !raw
+                        .slice(1, boundary)
+                        .some((m) => m._getType() === 'human' && typeof m.content === 'string' && explicitStyle.test(m.content))
+                        ? runtime.adaptive?.()
+                        : undefined
+                const hint = personal || inferred
+                runtime.metric?.({ preserved: true, personal: !!personal, preference: !!hint })
+                return hint ? [...raw.slice(0, boundary), new AIMessage(hint), ...raw.slice(boundary)] : raw
+            }
             const history = raw.slice(1, boundary)
             if (previous) {
                 if (!sameHistory(previous, history)) bypass = true
@@ -139,7 +179,9 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
                 useHints && !styleBlocked
                     ? (c.stage3 ? runtime.preference?.() : undefined) || (c.stage4 ? runtime.adaptive?.() : undefined)
                     : undefined
-            if (preference) candidate.push(new AIMessage(preference))
+            const personal = c.stage4 && !c.observe ? runtime.personal?.() : undefined
+            const hint = [personal, preference].filter(Boolean).join('\n')
+            if (hint) candidate.push(new AIMessage(hint))
             const delta = size - candidate.reduce((n, m) => n + (m.content as string).length, 0)
             if (performance.now() - start > 3) return skip(5)
             runtime.metric?.({
@@ -147,11 +189,12 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
                 styleBlocked,
                 repeats,
                 summaries,
-                preference: !!preference,
+                personal: !!personal,
+                preference: !!hint,
                 estimatedTokensSaved: Math.trunc(delta / 3),
                 cpuMicros: Math.round((performance.now() - start) * 1000)
             })
-            if (c.observe || (!preference && delta < 96)) return raw
+            if (c.observe || (!hint && delta < 96)) return raw
             selected = candidate
             return [raw[0], ...candidate, ...raw.slice(boundary)]
         } catch {

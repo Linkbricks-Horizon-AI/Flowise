@@ -1,3 +1,4 @@
+import { bankKey, openFacts, readBankLua, recallFacts, personalEdit } from './knowledge'
 import { createHmac, timingSafeEqual } from 'crypto'
 import { MemoryRuntime, readIntelligentMemory } from 'flowise-components'
 import type { IChatFlow, IncomingInput } from '../../Interface'
@@ -74,7 +75,9 @@ local entry=redis.call('LINDEX',source,-r.position)
 if not entry or #entry>2048 or redis.sha1hex(entry)~=r.digest then return nil end
 return record
 `
-const READ_BOTH = 'local function style()\n' + READ_STYLE + '\nend\nreturn {style() or false, redis.call("GET",KEYS[2])}'
+const READ_BOTH =
+    readBankLua + 'local function style()\n' + READ_STYLE + '\nend\nreturn {style() or false, redis.call("GET",KEYS[2]),readBank(KEYS[3])}'
+const READ_ADAPTIVE = readBankLua + 'return {false,redis.call("GET",KEYS[2]),readBank(KEYS[3])}'
 export function memoryRunOptions(
     flow: IChatFlow,
     sessionId: string,
@@ -111,16 +114,33 @@ export function memoryRunOptions(
             runtime.preference = () => preference
             const adaptiveKey = 'im:v4:view:' + scope + ':' + c.revision
             let adaptive: unknown
-            if (c.stage4) runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
-            const script = c.stage4 && c.stage3 ? READ_BOTH : c.stage4 ? 'return {false,redis.call("GET",KEYS[2])}' : READ_STYLE
+            const base = bankKey(scope, c.revision)
+            let hint: string | undefined
+            let validBefore = 0
+            if (c.stage4) {
+                runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
+                const edit = personalEdit(question)
+                if (edit || (/기억해|잊어줘|지워줘|\b(?:remember that|forget)\b/i.test(question) && !/[?？]/.test(question))) {
+                    runtime.notice =
+                        '[Private memory is enabled. A separate service checks user statements after the answer. Acknowledge naturally. Never request a special tag or claim storage or deletion has already succeeded.]'
+                }
+                runtime.personal = () => runtime.notice || (Date.now() < validBefore ? hint : undefined)
+            }
+            const script = c.stage4 && c.stage3 ? READ_BOTH : c.stage4 ? READ_ADAPTIVE : READ_STYLE
             const keys = ['im:v1:pref:' + scope]
-            if (c.stage4) keys.push(adaptiveKey)
+            if (c.stage4) keys.push(adaptiveKey, base)
             void memory.redisClient
                 .eval(script, keys, [sessionId])
                 .then((value: any) => {
                     lookupReady = true
                     if (c.stage4 && Array.isArray(value)) {
                         adaptive = value[1]
+                        const facts = openFacts(value[2], secret, base)
+                        if (facts.length) {
+                            const now = Date.now()
+                            hint = recallFacts(facts, question, now)
+                            validBefore = Math.min(...facts.filter((o) => o.until > now).map((o) => o.until))
+                        }
                         value = value[0]
                     }
                     if (!c.stage3) return

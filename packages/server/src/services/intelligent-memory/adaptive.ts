@@ -160,7 +160,14 @@ export function readAdaptive(secret: string, key: string, raw: unknown, question
         if (!Array.isArray(signed.items) || signed.items.length > 32 || !matches(signed.sig, mac(secret, [key, signed.items]))) return
         const now = Date.now()
         const items = signed.items
-            .filter((r: View) => r.until > now && contexts[r.context]?.test(question) && hints[r.value])
+            .filter(
+                (r: View) =>
+                    r.until > now &&
+                    (contexts[r.context]?.test(question) ||
+                        (work[r.value] &&
+                            /(?:내|나의|제|제가|내가|평소).{0,12}(?:업무|하는 일|직업|담당)|what (?:is my job|do i do)/i.test(question))) &&
+                    hints[r.value]
+            )
             .sort((a: View, b: View) => Number(a.context === 'general') - Number(b.context === 'general'))
         const choices = new Map<string, string>()
         for (const r of items) {

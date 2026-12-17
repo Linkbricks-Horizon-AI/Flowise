@@ -16,7 +16,7 @@ const stages = [
     [
         'stage4',
         '4. Adaptive memory',
-        'Learn recurring work and preferences from verified private MAIN chats. A background worker classifies eligible short sentences using an external model.'
+        'Remember personal facts, relationships, projects and preferences in verified private MAIN chats. Eligible statements can be analyzed by an external model.'
     ]
 ]
 
@@ -150,8 +150,10 @@ export default function IntelligentMemory() {
             ))}
             {draft.enabled && draft.stage4 && (
                 <Alert severity='info'>
-                    MAIN only. The worker receives one approved sentence per request, up to 160 characters. Preferences require three
-                    independent examples across two chats. Current instructions take priority.
+                    A single message can save a fact about you or a person you mention. Eligible statements up to 384 characters may go to
+                    the external model. Memory expires within 30 days or earlier with the original TTL. Say “Forget my best friend” to
+                    remove a relationship or “Forget all memories” to reset personal memory. Inferred writing preferences need three
+                    examples in two chats.
                 </Alert>
             )}
             {draft.enabled && draft.stage3 && (

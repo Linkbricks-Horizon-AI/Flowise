@@ -1,3 +1,5 @@
+import { factInput, grounded, type Fact } from './factPolicy'
+import { personalEdit, updateBank, type VectorChange, vectorTask, authenticateRecord, revisionMember } from './knowledge'
 import { Queue } from 'bullmq'
 import { createHmac, randomUUID } from 'crypto'
 import type { Request, Response } from 'express'
@@ -17,6 +19,34 @@ const hex = /^[0-9a-f]{64}$/
 const uuid = /^[0-9a-f-]{36}$/i
 const ackPattern = /^v4\.([0-9a-f]{64})\.(\d{1,15})\.([01])\.([0-9a-f]{64})$/
 let queue: Queue | undefined
+let vectorQueue: Queue | undefined
+const indexQueue = 'memory-vectors-v1'
+export function vectorSignature(key: string, op: VectorChange) {
+    return sign(key, [indexQueue, prefix, op.op, op.scope, op.revision, op.id, op.until])
+}
+async function dispatchVectors(queue: Queue, key: string, changes: VectorChange[]) {
+    if (!changes.length) return
+    if (!vectorQueue) {
+        vectorQueue = new Queue(indexQueue, { prefix, connection: queue.opts.connection })
+        vectorQueue.on('error', () => logger.warn('[AdaptiveMemory] index queue unavailable'))
+    }
+    await vectorQueue.addBulk(
+        changes.map((change) => {
+            const signature = vectorSignature(key, change)
+            return {
+                name: 'vector-v1',
+                data: { ...change, signature },
+                opts: {
+                    jobId: signature,
+                    attempts: change.op === 'remove' ? 12 : 4,
+                    backoff: { type: 'exponential', delay: 4000 },
+                    removeOnComplete: true,
+                    removeOnFail: { age: 86400, count: 200 }
+                }
+            }
+        })
+    )
+}
 
 function jobs() {
     if (!queue) {
@@ -44,6 +74,7 @@ export function sign(key: string, fields: (string | number)[]) {
 }
 type Store = (...command: (string | number)[]) => Promise<any>
 type Policy = {
+    publish?: (change: VectorChange) => void
     flow: ChatFlow
     revision: number
     styleRevision: number
@@ -53,7 +84,18 @@ type Policy = {
     store: Store
     secret: string
 }
-type Task = { scope: string; revision: number; session: string; position: number; tag: string; source: Source; expiresAt: number }
+type Task = {
+    registry?: string
+    outbox?: string
+    mode?: 'facts'
+    scope: string
+    revision: number
+    session: string
+    position: number
+    tag: string
+    source: Source
+    expiresAt: number
+}
 type Profile = { version: string; clearedAt: number; candidates: Evidence[] }
 type Lease = { lease: string; ref: string; generation: string; version?: string }
 const jobKey = (ref: string) => 'im:v4:job:' + ref
@@ -61,7 +103,7 @@ const dataKey = (job: Task) => 'im:v4:data:' + job.scope + ':' + job.revision
 const viewKey = (job: Task) => 'im:v4:view:' + job.scope + ':' + job.revision
 const lockKey = (job: Task) => 'im:v4:lock:' + job.scope + ':' + job.revision
 
-async function current(db: EntityManager, lock: boolean): Promise<Policy | undefined> {
+async function current(db: EntityManager, lock: boolean, cleanupOnly = false): Promise<Policy | undefined> {
     const id = process.env.VORA_MEMORY_MAIN_FLOW_ID
     const secret = memorySecret()
     if (!id || !secret) return
@@ -69,9 +111,9 @@ async function current(db: EntityManager, lock: boolean): Promise<Policy | undef
         .getRepository(ChatFlow)
         .findOne({ where: { id }, ...(lock ? { lock: { mode: 'pessimistic_read' as const } } : {}) })
     const c = readIntelligentMemory(flow?.apiConfig)
-    if (!flow?.workspaceId || !c?.stage4 || c.observe || /smart/i.test(flow.name)) return
+    if (!flow?.workspaceId || (!cleanupOnly && (!c?.stage4 || c.observe || /smart/i.test(flow.name)))) return
     const target = memoryBinding(flow.flowData)
-    if (!target || c.binding !== target.binding || !/^https:\/\/[a-z0-9-]+\.upstash\.io$/i.test(target.origin)) return
+    if (!target || (!cleanupOnly && c?.binding !== target.binding) || !/^https:\/\/[a-z0-9-]+\.upstash\.io$/i.test(target.origin)) return
     const credentialId = JSON.parse(flow.flowData).nodes.find((n: any) => n.id === target.nodeId)?.data?.credential
     if (!credentialId) return
     const credential = await db
@@ -96,11 +138,11 @@ async function current(db: EntityManager, lock: boolean): Promise<Policy | undef
     return {
         flow,
         secret,
-        revision: c.revision,
-        styleRevision: c.styleRevision ?? c.revision,
-        stage3: c.stage3,
+        revision: c?.revision ?? 0,
+        styleRevision: c?.styleRevision ?? c?.revision ?? 0,
+        stage3: !!c?.stage3,
         origin: target.origin,
-        binding: c.binding,
+        binding: target.binding,
         store
     }
 }
@@ -126,7 +168,12 @@ if old and tonumber(cjson.decode(old).clearedAt or 0)>=tonumber(ARGV[1]) then re
 redis.call('SET',KEYS[1],ARGV[2],'EX',1800)
 redis.call('DEL',KEYS[2],KEYS[3])
 return 1`
-export async function complete(p: Policy, b: any, enqueue: (ref: string, expiresAt: number) => Promise<void>) {
+export async function complete(
+    p: Policy,
+    b: any,
+    enqueue: (ref: string, expiresAt: number) => Promise<void>,
+    locked: (commit: () => Promise<boolean>) => Promise<boolean> = (commit) => commit()
+) {
     const { flow, secret, revision, origin, binding, store } = p
     if (
         b?.flow !== flow.id ||
@@ -167,7 +214,18 @@ export async function complete(p: Policy, b: any, enqueue: (ref: string, expires
         const ref = mac(secret, ['event-v4', scope, revision, session, position, fingerprint])
         const source = { event: ref, session, at: Number(time), expiresAt: now + ttl - 5000, fingerprint }
         const expiresAt = Math.min(now + 600000, source.expiresAt)
-        const task: Task = { scope, revision, session: b.session, position, tag: mac(secret, [ref, raw]), source, expiresAt }
+        const registry = 'im:v4:registry:' + mac(secret, ['eraser-v1', owner, flow.workspaceId, flow.id, binding])
+        const task: Task = {
+            registry,
+            outbox: outboxKey(secret, flow.id),
+            scope,
+            revision,
+            session: b.session,
+            position,
+            tag: mac(secret, [ref, raw]),
+            source,
+            expiresAt
+        }
         if (
             /^(?:내 )?(?:답변|응답) (?:스타일|선호|선호도)(?:를|를 모두)? (?:잊어줘|지워줘|초기화해줘)$|^forget my response style$/i.test(
                 text.trim().replace(/[.!。]$/, '')
@@ -185,7 +243,42 @@ export async function complete(p: Policy, b: any, enqueue: (ref: string, expires
             )
             return { status: 'cleared' }
         }
-        if (!reviewSentence(text)) return skip
+        const edit = personalEdit(text)
+        if (edit) {
+            const ok = await locked(async () => {
+                if (edit.forget === '*') {
+                    const prior = await store('ZRANGEBYSCORE', registry, Date.now(), '+inf')
+                    for (const rawVersion of prior) {
+                        const [oldScope, oldRevision] = JSON.parse(rawVersion)
+                        if (
+                            !hex.test(oldScope) ||
+                            !Number.isSafeInteger(oldRevision) ||
+                            rawVersion !== revisionMember(secret, registry, oldScope, oldRevision)
+                        )
+                            return false
+                        if (oldScope === scope && oldRevision === revision) continue
+                        if (
+                            !(await updateBank(
+                                store,
+                                secret,
+                                { ...task, scope: oldScope, revision: oldRevision },
+                                raw,
+                                edit,
+                                undefined,
+                                p.publish
+                            ))
+                        )
+                            return false
+                    }
+                }
+                return updateBank(store, secret, task, raw, edit, undefined, p.publish)
+            })
+            return ok ? { status: edit.forget ? 'forgotten' : 'retained' } : skip
+        }
+        if (!reviewSentence(text)) {
+            if (!factInput(text)) return skip
+            task.mode = 'facts'
+        }
         const pointer = JSON.stringify({ task, signature: mac(secret, [ref, task]) })
         if (!(await store('SET', jobKey(ref), pointer, 'NX', 'PXAT', expiresAt))) return { status: 'duplicate' }
         try {
@@ -245,7 +338,7 @@ export async function claimTask(p: Policy, b: any, key: string) {
     )
     if (raw === 'busy') return { status: 'busy' }
     if (!raw || !matches(t.tag, mac(p.secret, [b.ref, raw]))) return skip
-    const text = reviewSentence(sourceContent(raw))
+    const text = t.mode === 'facts' ? factInput(sourceContent(raw)) : reviewSentence(sourceContent(raw))
     const profile: Profile = state ? JSON.parse(state) : { version: '', clearedAt: 0, candidates: [] }
     if (!text || profile.clearedAt >= t.source.at) return skip
     return {
@@ -263,8 +356,9 @@ export async function claimTask(p: Policy, b: any, key: string) {
             budgetAllowed: true,
             privacyReviewed: true
         },
+        ...(t.mode && { mode: t.mode }),
         turns: [{ ...t.source, text }],
-        candidates: profile.candidates
+        candidates: t.mode ? [] : profile.candidates
     }
 }
 
@@ -298,6 +392,21 @@ export async function commitTask(p: Policy, b: any) {
     if (!raw || !matches(t.tag, mac(p.secret, [b.ref, raw]))) return skip
     const profile: Profile = old ? JSON.parse(old) : { version: '', clearedAt: 0, candidates: [] }
     if (profile.clearedAt >= t.source.at || Date.now() >= t.expiresAt) return skip
+    if (t.mode === 'facts') {
+        const input = factInput(sourceContent(raw))
+        if (!input || !Array.isArray(b.facts) || b.facts.length > 5 || !b.facts.every((r: Fact) => grounded(input, r))) return skip
+        const lease = JSON.stringify({ lease: b.lease, ref: b.ref, generation: b.generation })
+        const written = await updateBank(
+            p.store,
+            p.secret,
+            t,
+            raw,
+            { facts: b.facts },
+            { lock: lockKey(t), ref: jobKey(b.ref), lease },
+            p.publish
+        )
+        return written ? { status: 'committed' } : skip
+    }
     const { view, candidates, expiresAt } = mergeEvidence(profile.candidates, b.changes, t.source, Date.now())
     const state = JSON.stringify({ version: b.ref, clearedAt: profile.clearedAt, candidates })
     const signed = JSON.stringify({ items: view, sig: mac(p.secret, [viewKey(t), view]) })
@@ -322,6 +431,47 @@ export async function commitTask(p: Policy, b: any) {
     return ok ? { status: 'committed' } : skip
 }
 
+const outboxKey = (secret: string, flow: string) => 'im:v4:purge:' + mac(secret, ['deletions', flow])
+// Only the authenticated worker can drain receipts. Never return any source content here.
+export async function purgeTask(p: Pick<Policy, 'flow' | 'secret' | 'store'>, key: string, ack?: unknown) {
+    const outbox = outboxKey(p.secret, p.flow.id)
+    if (ack !== undefined) {
+        if (typeof ack !== 'string' || ack.length > 640) return skip
+        const [op, tag] = JSON.parse(ack)
+        if (op?.op !== 'remove' || !matches(tag, authenticateRecord(p.secret, outbox, op))) return skip
+        await p.store('ZREM', outbox, ack)
+        return { status: 'committed' }
+    }
+    const rows: string[] = await p.store(
+        'EVAL',
+        `
+ local page=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',ARGV[1],'LIMIT',0,16)
+ for _,v in ipairs(page) do redis.call('ZADD',KEYS[1],tonumber(ARGV[1])+90000,v) end
+ return page`,
+        1,
+        outbox,
+        Date.now()
+    )
+    return {
+        status: 'purge',
+        jobs: rows.flatMap((receipt: string) => {
+            try {
+                const [op, tag] = JSON.parse(receipt)
+                if (
+                    op?.op === 'remove' &&
+                    Number.isSafeInteger(op.revision) &&
+                    op.revision > 0 &&
+                    matches(tag, authenticateRecord(p.secret, outbox, op))
+                )
+                    return [{ receipt, data: { ...op, signature: vectorSignature(key, op) } }]
+            } catch {
+                /* A malformed item must not block other users' removals. */
+            }
+            logger.warn('[AdaptiveMemory] invalid cleanup receipt')
+            return []
+        })
+    }
+}
 export async function memoryBroker(db: DataSource, req: Request, res: Response) {
     const action = req.params.action
     const secret = memorySecret()
@@ -346,17 +496,37 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
         const client = await queue.client
         if (!(await client.set(prefix + ':nonce:' + nonce, '1', 'EX', 65, 'NX'))) return res.sendStatus(409)
         let result
-        if (action === 'commit') {
+        const changes: VectorChange[] = []
+        const publish = (op: VectorChange) => {
+            changes.push(op)
+        }
+        if (action !== 'complete' && data?.op === 'purge') {
+            const active = await current(db.manager, false, true)
+            if (!active || (action === 'commit' && typeof data.receipt !== 'string')) return res.json(skip)
+            return res.set('Cache-Control', 'no-store').json(await purgeTask(active, key, action === 'commit' ? data.receipt : undefined))
+        }
+        if (action !== 'complete' && data?.op === 'index') {
+            if (!matches(data.signature, vectorSignature(key, data)) || (action === 'commit' && !Array.isArray(data.neighbors)))
+                return res.sendStatus(401)
+            const sync = async (manager: EntityManager, lock: boolean) => {
+                const p = await current(manager, lock)
+                return p ? vectorTask(p.store, p.secret, p.revision, data, lock ? data.neighbors : undefined) : skip
+            }
+            result = action === 'commit' ? await db.transaction((manager) => sync(manager, true)) : await sync(db.manager, false)
+            logger.info('[AdaptiveMemory] index_' + action + ' ' + result.status)
+            return res.set('Cache-Control', 'no-store').json(result)
+        } else if (action === 'commit') {
             result = await db.transaction(async (manager) => {
                 const p = await current(manager, true)
-                return p ? commitTask(p, data) : skip
+                return p ? commitTask({ ...p, publish }, data) : skip
             })
         } else {
             const p = await current(db.manager, false)
             if (!p) result = skip
             else if (action === 'claim') result = await claimTask(p, data, key)
-            else
-                result = await complete(p, data, async (ref, expiresAt) => {
+            else {
+                // Direct edits require the same live, locked policy check as asynchronous commits.
+                const enqueue = async (ref: string, expiresAt: number) => {
                     const counts = await queue.getJobCounts('waiting', 'delayed')
                     if (counts.waiting + counts.delayed >= 200) throw Error('backlog')
                     const signature = sign(key, [queueName, prefix, 'learn-v1', ref, expiresAt])
@@ -371,8 +541,24 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
                             removeOnFail: { age: 3600, count: 100 }
                         }
                     )
-                })
+                }
+                result = await complete({ ...p, publish }, data, enqueue, async (commit) =>
+                    db.transaction(async (manager) => {
+                        const active = await current(manager, true)
+                        if (
+                            !active ||
+                            active.revision !== p.revision ||
+                            active.binding !== p.binding ||
+                            active.styleRevision !== p.styleRevision
+                        )
+                            return false
+                        return commit()
+                    })
+                )
+            }
         }
+        // Dispatch only after the database transaction has completed. Never hold a chat stream open.
+        if (changes.length) void dispatchVectors(queue, key, changes).catch(() => logger.warn('[AdaptiveMemory] index enqueue failed'))
         logger.info('[AdaptiveMemory] ' + action + ' ' + result.status)
         return res.set('Cache-Control', 'no-store').json(result)
     } catch {
