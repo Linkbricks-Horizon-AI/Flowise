@@ -1,0 +1,382 @@
+import { Queue } from 'bullmq'
+import { createHmac, randomUUID } from 'crypto'
+import type { Request, Response } from 'express'
+import { readIntelligentMemory } from 'flowise-components'
+import type { DataSource, EntityManager } from 'typeorm'
+import { ChatFlow } from '../../database/entities/ChatFlow'
+import { Credential } from '../../database/entities/Credential'
+import { decryptCredentialData } from '../../utils'
+import logger from '../../utils/logger'
+import { mac, matches, mergeEvidence, reviewSentence, type Source, type Evidence } from './adaptive'
+import { memoryBinding, memorySecret } from './index'
+
+const prefix = 'vora-memory-production'
+const queueName = 'memory-learning-v1'
+const skip = { status: 'skip' }
+const hex = /^[0-9a-f]{64}$/
+const uuid = /^[0-9a-f-]{36}$/i
+const ackPattern = /^v4\.([0-9a-f]{64})\.(\d{1,15})\.([01])\.([0-9a-f]{64})$/
+let queue: Queue | undefined
+
+function jobs() {
+    if (!queue) {
+        const url = new URL(process.env.REDIS_URL || '')
+        if (!['redis:', 'rediss:'].includes(url.protocol)) throw Error('queue')
+        queue = new Queue(queueName, {
+            prefix,
+            connection: {
+                host: url.hostname,
+                port: Number(url.port || 6379),
+                username: decodeURIComponent(url.username) || undefined,
+                password: decodeURIComponent(url.password) || undefined,
+                db: Number(url.pathname.slice(1) || 0),
+                tls: url.protocol === 'rediss:' ? {} : undefined,
+                maxRetriesPerRequest: 1,
+                connectTimeout: 2000
+            }
+        })
+        queue.on('error', () => logger.warn('[AdaptiveMemory] queue unavailable'))
+    }
+    return queue
+}
+export function sign(key: string, fields: (string | number)[]) {
+    return createHmac('sha256', key).update(fields.join('\n')).digest('hex')
+}
+type Store = (...command: (string | number)[]) => Promise<any>
+type Policy = {
+    flow: ChatFlow
+    revision: number
+    styleRevision: number
+    stage3: boolean
+    binding: string
+    origin: string
+    store: Store
+    secret: string
+}
+type Task = { scope: string; revision: number; session: string; position: number; tag: string; source: Source; expiresAt: number }
+type Profile = { version: string; clearedAt: number; candidates: Evidence[] }
+type Lease = { lease: string; ref: string; generation: string; version?: string }
+const jobKey = (ref: string) => 'im:v4:job:' + ref
+const dataKey = (job: Task) => 'im:v4:data:' + job.scope + ':' + job.revision
+const viewKey = (job: Task) => 'im:v4:view:' + job.scope + ':' + job.revision
+const lockKey = (job: Task) => 'im:v4:lock:' + job.scope + ':' + job.revision
+
+async function current(db: EntityManager, lock: boolean): Promise<Policy | undefined> {
+    const id = process.env.VORA_MEMORY_MAIN_FLOW_ID
+    const secret = memorySecret()
+    if (!id || !secret) return
+    const flow = await db
+        .getRepository(ChatFlow)
+        .findOne({ where: { id }, ...(lock ? { lock: { mode: 'pessimistic_read' as const } } : {}) })
+    const c = readIntelligentMemory(flow?.apiConfig)
+    if (!flow?.workspaceId || !c?.stage4 || c.observe || /smart/i.test(flow.name)) return
+    const target = memoryBinding(flow.flowData)
+    if (!target || c.binding !== target.binding || !/^https:\/\/[a-z0-9-]+\.upstash\.io$/i.test(target.origin)) return
+    const credentialId = JSON.parse(flow.flowData).nodes.find((n: any) => n.id === target.nodeId)?.data?.credential
+    if (!credentialId) return
+    const credential = await db
+        .getRepository(Credential)
+        .findOneBy({ id: credentialId, workspaceId: flow.workspaceId, credentialName: 'upstashRedisMemoryApi' })
+    if (!credential) return
+    const token = (await decryptCredentialData(credential.encryptedData)).upstashRestToken
+    if (typeof token !== 'string' || !token) return
+    const store: Store = async (...command) => {
+        const res = await fetch(target.origin, {
+            method: 'POST',
+            headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+            redirect: 'error',
+            body: JSON.stringify(command),
+            signal: AbortSignal.timeout(1600)
+        })
+        if (!res.ok) throw Error('memory')
+        const parsed: any = await res.json()
+        if (parsed.error) throw Error('memory')
+        return parsed.result
+    }
+    return {
+        flow,
+        secret,
+        revision: c.revision,
+        styleRevision: c.styleRevision ?? c.revision,
+        stage3: c.stage3,
+        origin: target.origin,
+        binding: c.binding,
+        store
+    }
+}
+function sourceContent(raw: unknown) {
+    if (typeof raw !== 'string' || raw.length > 4096) return
+    const m = JSON.parse(raw)
+    if (m?.type === 'human' && typeof m.data?.content === 'string') return m.data.content as string
+}
+const sourceScript = `
+local n=redis.call('LLEN',KEYS[1])
+local ttl=redis.call('PTTL',KEYS[1])
+if n<2 or ttl==-2 then return {} end
+if ttl==-1 then ttl=2592000000 end
+local out={n,math.min(ttl,2592000000)}
+for i=1,math.min(n-1,9),2 do
+ local row=redis.call('LINDEX',KEYS[1],i)
+ if row and #row<4096 then table.insert(out,row) else table.insert(out,'') end
+end
+return out`
+const clearScript = `
+local old=redis.call('GET',KEYS[1])
+if old and tonumber(cjson.decode(old).clearedAt or 0)>=tonumber(ARGV[1]) then return 0 end
+redis.call('SET',KEYS[1],ARGV[2],'EX',1800)
+redis.call('DEL',KEYS[2],KEYS[3])
+return 1`
+export async function complete(p: Policy, b: any, enqueue: (ref: string, expiresAt: number) => Promise<void>) {
+    const { flow, secret, revision, origin, binding, store } = p
+    if (
+        b?.flow !== flow.id ||
+        typeof b.session !== 'string' ||
+        !uuid.test(b.session) ||
+        typeof b.proof !== 'string' ||
+        !/^\d{13}\.[a-f0-9]{64}\.[a-f0-9]{64}$/.test(b.proof)
+    )
+        return skip
+    const ack = ackPattern.exec(b.ack)
+    if (
+        !ack ||
+        ack[2] !== String(revision) ||
+        ack[3] !== String(+p.stage3) ||
+        !matches(ack[4], mac(secret, ['ack-v4', b.proof, ...ack.slice(1, 4)]))
+    )
+        return skip
+    const [time, owner, tag] = b.proof.split('.')
+    const scope = mac(secret, ['scope-v1', owner, flow.workspaceId, flow.id, binding, p.styleRevision])
+    const now = Date.now()
+    if (!matches(ack[1], scope) || Number(time) > now + 30000 || now - Number(time) > 600000) return skip
+    const [n, ttl, ...rows] = await store('EVAL', sourceScript, 1, b.session)
+    if (!n || !ttl || ttl < 15000) return skip
+    for (const [index, raw] of rows.entries()) {
+        if (!raw) continue
+        const text = sourceContent(raw)
+        if (!text || !matches(tag, mac(secret, ['request-v1', time, owner, flow.id, b.session, origin, text]))) continue
+        const position = n - 1 - 2 * index
+        const fingerprint = mac(secret, [
+            'content-v4',
+            scope,
+            text
+                .normalize('NFC')
+                .replace(/[\s.!。]/g, '')
+                .toLowerCase()
+        ])
+        const session = mac(secret, ['session-v4', scope, b.session])
+        const ref = mac(secret, ['event-v4', scope, revision, session, position, fingerprint])
+        const source = { event: ref, session, at: Number(time), expiresAt: now + ttl - 5000, fingerprint }
+        const expiresAt = Math.min(now + 600000, source.expiresAt)
+        const task: Task = { scope, revision, session: b.session, position, tag: mac(secret, [ref, raw]), source, expiresAt }
+        if (
+            /^(?:내 )?(?:답변|응답) (?:스타일|선호|선호도)(?:를|를 모두)? (?:잊어줘|지워줘|초기화해줘)$|^forget my response style$/i.test(
+                text.trim().replace(/[.!。]$/, '')
+            )
+        ) {
+            await store(
+                'EVAL',
+                clearScript,
+                3,
+                dataKey(task),
+                viewKey(task),
+                lockKey(task),
+                time,
+                JSON.stringify({ version: ref, clearedAt: Number(time), candidates: [] })
+            )
+            return { status: 'cleared' }
+        }
+        if (!reviewSentence(text)) return skip
+        const pointer = JSON.stringify({ task, signature: mac(secret, [ref, task]) })
+        if (!(await store('SET', jobKey(ref), pointer, 'NX', 'PXAT', expiresAt))) return { status: 'duplicate' }
+        try {
+            await enqueue(ref, expiresAt)
+        } catch (e) {
+            await store('DEL', jobKey(ref))
+            throw e
+        }
+        return { status: 'queued' }
+    }
+    return skip
+}
+
+async function load(p: Policy, ref: string) {
+    if (typeof ref !== 'string' || !hex.test(ref)) return
+    const raw = await p.store('GET', jobKey(ref))
+    if (!raw) return
+    const { task, signature } = JSON.parse(raw)
+    if (
+        !matches(signature, mac(p.secret, [ref, task])) ||
+        task.revision !== p.revision ||
+        task.expiresAt <= Date.now() ||
+        task.source.event !== ref
+    )
+        return
+    return task as Task
+}
+
+const claimScript = `
+local text=redis.call('LINDEX',KEYS[1],-tonumber(ARGV[1]))
+if not text or #text>4096 then return {} end
+local state=redis.call('GET',KEYS[2]) or ''
+if redis.call('EXISTS',KEYS[3])==1 then return {'busy'} end
+if tonumber(redis.call('GET',KEYS[4]) or '0')>=500 or tonumber(redis.call('GET',KEYS[5]) or '0')>=20 then return {} end
+for i=4,5 do if redis.call('INCR',KEYS[i])==1 then redis.call('EXPIRE',KEYS[i],86400) end end
+redis.call('SET',KEYS[3],ARGV[2],'PX',25000)
+return {text,state}`
+export async function claimTask(p: Policy, b: any, key: string) {
+    if (b?.v !== 1 || !matches(b.signature, sign(key, [queueName, prefix, 'learn-v1', b.ref, b.expiresAt]))) return skip
+    const t = await load(p, b.ref)
+    if (!t || t.expiresAt !== b.expiresAt) return skip
+    const lease = randomUUID()
+    const generation = mac(p.secret, ['lease', b.ref, lease, t.revision])
+    const leaseUntil = Math.min(t.expiresAt, Date.now() + 25000)
+    const budget = 'im:v4:budget:' + p.flow.id
+    const [raw, state] = await p.store(
+        'EVAL',
+        claimScript,
+        5,
+        t.session,
+        dataKey(t),
+        lockKey(t),
+        budget,
+        budget + ':' + t.scope,
+        t.position,
+        JSON.stringify({ lease, ref: b.ref, generation })
+    )
+    if (raw === 'busy') return { status: 'busy' }
+    if (!raw || !matches(t.tag, mac(p.secret, [b.ref, raw]))) return skip
+    const text = reviewSentence(sourceContent(raw))
+    const profile: Profile = state ? JSON.parse(state) : { version: '', clearedAt: 0, candidates: [] }
+    if (!text || profile.clearedAt >= t.source.at) return skip
+    return {
+        status: 'ready',
+        ref: b.ref,
+        lease,
+        generation,
+        leaseUntil,
+        policy: {
+            enabled: true,
+            stage4: true,
+            observeOnly: false,
+            verifiedPrivate: true,
+            scope: 'MAIN_NORMAL',
+            budgetAllowed: true,
+            privacyReviewed: true
+        },
+        turns: [{ ...t.source, text }],
+        candidates: profile.candidates
+    }
+}
+
+const commitScript = `
+if redis.call('GET',KEYS[1])~=ARGV[1] or not redis.call('GET',KEYS[2]) or (redis.call('GET',KEYS[3]) or '')~=ARGV[2] then return 0 end
+if redis.call('LINDEX',KEYS[5],-tonumber(ARGV[6]))~=ARGV[7] then return 0 end
+if ARGV[3]~='' then
+ redis.call('SET',KEYS[3],ARGV[3],'PXAT',ARGV[5])
+ if ARGV[4]=='' then redis.call('DEL',KEYS[4]) else redis.call('SET',KEYS[4],ARGV[4],'PXAT',ARGV[5]) end
+end
+redis.call('DEL',KEYS[1],KEYS[2])
+return 1`
+export async function commitTask(p: Policy, b: any) {
+    if (
+        !b ||
+        typeof b.lease !== 'string' ||
+        !uuid.test(b.lease) ||
+        !matches(b.generation, mac(p.secret, ['lease', b.ref, b.lease, p.revision]))
+    )
+        return skip
+    const t = await load(p, b.ref)
+    if (!t) return skip
+    const [old, raw] = await p.store(
+        'EVAL',
+        "return {redis.call('GET',KEYS[1]) or '',redis.call('LINDEX',KEYS[2],-tonumber(ARGV[1])) or ''}",
+        2,
+        dataKey(t),
+        t.session,
+        t.position
+    )
+    if (!raw || !matches(t.tag, mac(p.secret, [b.ref, raw]))) return skip
+    const profile: Profile = old ? JSON.parse(old) : { version: '', clearedAt: 0, candidates: [] }
+    if (profile.clearedAt >= t.source.at || Date.now() >= t.expiresAt) return skip
+    const { view, candidates, expiresAt } = mergeEvidence(profile.candidates, b.changes, t.source, Date.now())
+    const state = JSON.stringify({ version: b.ref, clearedAt: profile.clearedAt, candidates })
+    const signed = JSON.stringify({ items: view, sig: mac(p.secret, [viewKey(t), view]) })
+    const lease: Lease = { lease: b.lease, ref: b.ref, generation: b.generation }
+    const ok = await p.store(
+        'EVAL',
+        commitScript,
+        5,
+        lockKey(t),
+        jobKey(b.ref),
+        dataKey(t),
+        viewKey(t),
+        t.session,
+        JSON.stringify(lease),
+        old,
+        b.changes.length ? state : '',
+        view.length ? signed : '',
+        expiresAt,
+        t.position,
+        raw
+    )
+    return ok ? { status: 'committed' } : skip
+}
+
+export async function memoryBroker(db: DataSource, req: Request, res: Response) {
+    const action = req.params.action
+    const secret = memorySecret()
+    if (!secret || !process.env.VORA_MEMORY_MAIN_FLOW_ID || !['claim', 'commit', 'complete'].includes(action) || !Buffer.isBuffer(req.body))
+        return res.sendStatus(404)
+    try {
+        const key = mac(secret, ['worker-v4', process.env.VORA_MEMORY_MAIN_FLOW_ID])
+        const stamp = req.get('x-memory-time') || ''
+        const nonce = req.get('x-memory-nonce') || ''
+        const body = req.body.toString('utf8')
+        const path = '/internal/vora-memory/v1/' + action
+        if (
+            req.originalUrl !== path ||
+            !uuid.test(nonce) ||
+            !/^\d{13}$/.test(stamp) ||
+            Math.abs(Date.now() - Number(stamp)) > 30000 ||
+            !matches(req.get('x-memory-signature'), sign(action === 'complete' ? secret : key, ['POST', path, stamp, nonce, body]))
+        )
+            return res.sendStatus(401)
+        const data = JSON.parse(body)
+        const queue = jobs()
+        const client = await queue.client
+        if (!(await client.set(prefix + ':nonce:' + nonce, '1', 'EX', 65, 'NX'))) return res.sendStatus(409)
+        let result
+        if (action === 'commit') {
+            result = await db.transaction(async (manager) => {
+                const p = await current(manager, true)
+                return p ? commitTask(p, data) : skip
+            })
+        } else {
+            const p = await current(db.manager, false)
+            if (!p) result = skip
+            else if (action === 'claim') result = await claimTask(p, data, key)
+            else
+                result = await complete(p, data, async (ref, expiresAt) => {
+                    const counts = await queue.getJobCounts('waiting', 'delayed')
+                    if (counts.waiting + counts.delayed >= 200) throw Error('backlog')
+                    const signature = sign(key, [queueName, prefix, 'learn-v1', ref, expiresAt])
+                    await queue.add(
+                        'learn-v1',
+                        { v: 1, ref, expiresAt, signature },
+                        {
+                            jobId: ref,
+                            attempts: 3,
+                            backoff: { type: 'exponential', delay: 30000 },
+                            removeOnComplete: { age: 3600, count: 100 },
+                            removeOnFail: { age: 3600, count: 100 }
+                        }
+                    )
+                })
+        }
+        logger.info('[AdaptiveMemory] ' + action + ' ' + result.status)
+        return res.set('Cache-Control', 'no-store').json(result)
+    } catch {
+        logger.warn('[AdaptiveMemory] ' + action + ' unavailable')
+        return res.sendStatus(503)
+    }
+}

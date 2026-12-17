@@ -6,6 +6,7 @@ export interface MemoryRuntime {
     question: string
     sessionId: string
     preference?: () => string | undefined
+    adaptive?: () => string | undefined
     metric?: (values: Record<string, number | boolean>) => void
 }
 
@@ -127,11 +128,11 @@ export function createMemoryProjection(runtime: MemoryRuntime) {
                 candidate.push(user, shorter ? new AIMessage(shorter) : answer)
             }
             const preference =
-                c.stage3 &&
+                (c.stage3 || c.stage4) &&
                 !c.observe &&
                 !explicitStyle.test(question) &&
                 !history.some((m, i) => i % 2 === 0 && explicitStyle.test(m.content as string))
-                    ? runtime.preference?.()
+                    ? (c.stage3 ? runtime.preference?.() : undefined) || (c.stage4 ? runtime.adaptive?.() : undefined)
                     : undefined
             if (preference) candidate.push(new AIMessage(preference))
             const delta = size - candidate.reduce((n, m) => n + (m.content as string).length, 0)

@@ -5,6 +5,8 @@ export interface IntelligentMemoryConfig {
     stage1: boolean
     stage2: boolean
     stage3: boolean
+    stage4?: boolean
+    styleRevision?: number
     observe: boolean
     recentTurns: number
     minTokens: number
@@ -17,7 +19,9 @@ export function validMemoryChoices(c: any): c is MemoryChoices {
     return (
         !!c &&
         ['enabled', 'stage1', 'stage2', 'stage3', 'observe'].every((k) => typeof c[k] === 'boolean') &&
-        (!c.enabled || c.stage1 || c.stage2 || c.stage3) &&
+        (!c.enabled || c.stage1 || c.stage2 || c.stage3 || c.stage4) &&
+        (c.stage4 === undefined || typeof c.stage4 === 'boolean') &&
+        (c.styleRevision === undefined || (Number.isSafeInteger(c.styleRevision) && c.styleRevision > 0)) &&
         Number.isSafeInteger(c.recentTurns) &&
         c.recentTurns >= 2 &&
         c.recentTurns <= 24 &&

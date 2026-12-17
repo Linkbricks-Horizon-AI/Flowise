@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'crypto'
 import { MemoryRuntime, readIntelligentMemory } from 'flowise-components'
 import type { IChatFlow, IncomingInput } from '../../Interface'
+import { readAdaptive } from './adaptive'
 import { memoryBinding, memorySecret } from './index'
 
 const admitted = new WeakMap<object, string>()
@@ -41,8 +42,12 @@ export function admitMemory(req: { body: IncomingInput; headers?: Record<string,
         if (Math.abs(Date.now() - Number(time)) > 120000) return
         const expected = mac(secret, ['request-v1', time, owner, flow.id, chatId, target.origin, question])
         if (!timingSafeEqual(Buffer.from(expected), Buffer.from(tag))) return
-        const scope = mac(secret, ['scope-v1', owner, flow.workspaceId, flow.id, c.binding, c.revision])
+        const scope = mac(secret, ['scope-v1', owner, flow.workspaceId, flow.id, c.binding, c.styleRevision ?? c.revision])
         admitted.set(req, scope)
+        if (c.stage4 && flow.id === process.env.VORA_MEMORY_MAIN_FLOW_ID) {
+            const fields = [scope, String(c.revision), c.stage3 ? '1' : '0']
+            return ['v4', ...fields, mac(secret, ['ack-v4', proof, ...fields])].join('.')
+        }
         if (c.stage3) return scope + '.' + mac(secret, ['ack-v1', proof, scope])
     } catch {
         return
@@ -69,6 +74,7 @@ local entry=redis.call('LINDEX',source,-r.position)
 if not entry or #entry>2048 or redis.sha1hex(entry)~=r.digest then return nil end
 return record
 `
+const READ_BOTH = 'local function style()\n' + READ_STYLE + '\nend\nreturn {style() or false, redis.call("GET",KEYS[2])}'
 export function memoryRunOptions(
     flow: IChatFlow,
     sessionId: string,
@@ -93,12 +99,23 @@ export function memoryRunOptions(
             return {}
         const runtime: MemoryRuntime = { config: c, sessionId, question, metric }
         const secret = memorySecret()
-        if (c.stage3 && !c.observe && scope && secret && /^[a-f0-9]{64}$/.test(scope)) {
+        if ((c.stage3 || c.stage4) && !c.observe && scope && secret && /^[a-f0-9]{64}$/.test(scope)) {
             let preference: string | undefined
             runtime.preference = () => preference
+            const adaptiveKey = 'im:v4:view:' + scope + ':' + c.revision
+            let adaptive: unknown
+            if (c.stage4) runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
+            const script = c.stage4 && c.stage3 ? READ_BOTH : c.stage4 ? 'return {false,redis.call("GET",KEYS[2])}' : READ_STYLE
+            const keys = ['im:v1:pref:' + scope]
+            if (c.stage4) keys.push(adaptiveKey)
             void memory.redisClient
-                .eval(READ_STYLE, ['im:v1:pref:' + scope], [sessionId])
+                .eval(script, keys, [sessionId])
                 .then((value: any) => {
+                    if (c.stage4 && Array.isArray(value)) {
+                        adaptive = value[1]
+                        value = value[0]
+                    }
+                    if (!c.stage3) return
                     const r = typeof value === 'string' ? JSON.parse(value) : value
                     if (!r || typeof r.signature !== 'string' || typeof r.source !== 'string' || r.source === sessionId) return
                     const style = Object.keys(styles).find(

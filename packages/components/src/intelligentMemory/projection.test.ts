@@ -114,3 +114,18 @@ describe('request-local memory projection', () => {
         expect(preference).toHaveBeenCalledTimes(1)
     })
 })
+
+it('applies adaptive memory independently after selection, explicit preferences take priority', () => {
+    const input = raw()
+    const projected = (stage3: boolean, stage4: boolean, observe = false) =>
+        createMemoryProjection({
+            ...runtime,
+            config: { ...config, stage1: false, stage3, stage4, observe },
+            preference: () => 'saved',
+            adaptive: () => 'inferred'
+        })(input)
+    expect(projected(false, true).at(-2)?.content).toBe('inferred')
+    expect(projected(true, true).at(-2)?.content).toBe('saved')
+    expect(projected(false, false)).toBe(input)
+    expect(projected(false, true, true)).toBe(input)
+})

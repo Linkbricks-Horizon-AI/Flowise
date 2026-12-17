@@ -44,6 +44,7 @@ test('defaults off, supports all on, individual stages, master off and reopen wi
     click('Enable all stages')
     expect(toggle(/Observe only/).checked).toBe(false)
     expect(toggle(/Long-term/).checked).toBe(true)
+    expect(toggle(/Adaptive memory/).checked).toBe(true)
     fireEvent.click(toggle(/Session summary/))
     click('Save')
     await screen.findByText(/saved for new requests/)
@@ -54,6 +55,7 @@ test('defaults off, supports all on, individual stages, master off and reopen wi
             stage1: true,
             stage2: false,
             stage3: true,
+            stage4: true,
             observe: false,
             expectedRevision: 0
         })
@@ -73,6 +75,7 @@ test('defaults off, supports all on, individual stages, master off and reopen wi
     expect(toggle(/History optimization/).checked).toBe(true)
     expect(toggle(/Session summary/).checked).toBe(false)
     expect(toggle(/Long-term/).checked).toBe(true)
+    expect(toggle(/Adaptive memory/).checked).toBe(true)
 })
 
 test('checks limits and refreshes conflicting settings without overwriting the saved version', async () => {

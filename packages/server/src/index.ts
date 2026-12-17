@@ -36,6 +36,7 @@ import { SSEStreamer } from './utils/SSEStreamer'
 import { Telemetry } from './utils/telemetry'
 import { getTrustProxy } from './utils/trustProxy'
 import { validateAPIKey } from './utils/validateKey'
+import { memoryBroker } from './services/intelligent-memory/broker'
 import { registerMeteringGate } from './metering/register'
 import { getCorsOptions, getIframeSecurityHeaders, sanitizeMiddleware, validateCorsConfig } from './utils/XSS'
 
@@ -198,6 +199,14 @@ export class App {
     async config() {
         // Limit is needed to allow sending/receiving base64 encoded string
         const flowise_file_size_limit = process.env.FLOWISE_FILE_SIZE_LIMIT || '50mb'
+
+        this.app.post(
+            '/internal/vora-memory/v1/:action',
+            express.raw({ type: 'application/json', limit: '128kb', inflate: false }),
+            (req, res) => {
+                void memoryBroker(this.AppDataSource, req, res)
+            }
+        )
 
         // Preserve raw bytes before JSON parsing for webhook HMAC signature verification
         const captureRawBody = (req: Request, _res: Response, buf: Buffer) => {

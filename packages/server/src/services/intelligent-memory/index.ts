@@ -55,6 +55,21 @@ export async function saveMemorySettings(dataSource: DataSource, id: string, wor
                 'Active stages require a shared VORA memory signing secret on the service, Web and Worker.'
             )
         const { enabled, stage1, stage2, stage3, observe, recentTurns, minTokens } = body
+        const stage4 = body.stage4 ?? prev?.stage4 ?? false
+        if (enabled && stage4 && id !== process.env.VORA_MEMORY_MAIN_FLOW_ID)
+            throw new InternalFlowiseError(StatusCodes.BAD_REQUEST, 'Adaptive memory is available only on the configured MAIN workflow')
+        const preserveStyle =
+            prev?.enabled &&
+            enabled &&
+            prev?.stage3 &&
+            stage3 &&
+            prev?.binding === target?.binding &&
+            prev?.stage1 === stage1 &&
+            prev?.stage2 === stage2 &&
+            prev?.observe === observe &&
+            prev?.recentTurns === recentTurns &&
+            prev?.minTokens === minTokens &&
+            !!prev?.stage4 !== stage4
         const config: IntelligentMemoryConfig = {
             version: 1,
             revision: revision + 1,
@@ -62,6 +77,8 @@ export async function saveMemorySettings(dataSource: DataSource, id: string, wor
             stage1,
             stage2,
             stage3,
+            ...(stage4 || body.stage4 === false ? { stage4 } : {}),
+            ...(preserveStyle ? { styleRevision: prev.styleRevision ?? revision } : {}),
             observe,
             recentTurns,
             minTokens,

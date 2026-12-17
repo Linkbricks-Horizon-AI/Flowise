@@ -165,3 +165,32 @@ it('never waits for Redis, handles outages and maps only authenticated codes to 
         expect(client.eval).toHaveBeenCalledTimes(1)
     }
 })
+
+it('issues a separate acknowledgement and projects only a signed relevant live item in a single lookup', async () => {
+    const old = process.env.VORA_MEMORY_MAIN_FLOW_ID
+    try {
+        process.env.VORA_MEMORY_MAIN_FLOW_ID = 'flow'
+        const req = request()
+        const current = flow({ stage4: true })
+        const ack = admitMemory(req, current)
+        const scope = getMemoryAdmission(req)!
+        expect(ack).toEqual(['v4', scope, 1, 1, mac(['ack-v4', req.headers['x-vora-memory'], scope, '1', '1'])].join('.'))
+        const items = [{ context: 'email', value: 'formal', until: Date.now() + 10000 }]
+        const signed = { items, sig: mac(['im:v4:view:' + scope + ':1', items]) }
+        const client = { eval: jest.fn(async () => [null, JSON.stringify(signed)]) }
+        const instance = { upstashBaseURL: url, redisClient: client }
+        const read = memoryRunOptions(current, session, '메일 초안 부탁해', instance, scope, undefined).intelligentMemory!
+        expect(read.adaptive?.()).toBeUndefined()
+        await Promise.resolve()
+        expect(read.adaptive?.()).toContain('formal')
+        expect(client.eval).toHaveBeenCalledTimes(1)
+        for (const q of ['발표 개요를 작성해', '메일을 친근하게 써줘']) {
+            const other = memoryRunOptions(current, session, q, instance, scope, undefined).intelligentMemory!
+            await Promise.resolve()
+            expect(other.adaptive?.()).toBeUndefined()
+        }
+    } finally {
+        if (old === undefined) delete process.env.VORA_MEMORY_MAIN_FLOW_ID
+        else process.env.VORA_MEMORY_MAIN_FLOW_ID = old
+    }
+})

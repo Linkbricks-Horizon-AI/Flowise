@@ -12,6 +12,11 @@ const stages = [
         'stage3',
         '3. Long-term preferences',
         'Use explicitly saved writing preferences across private VORA chats. Requires a verified user and the same Upstash connection.'
+    ],
+    [
+        'stage4',
+        '4. Adaptive memory',
+        'Learn recurring work and preferences from verified private MAIN chats. A background worker classifies eligible short sentences using an external model.'
     ]
 ]
 
@@ -27,6 +32,7 @@ function settings(flow) {
         stage1: value?.stage1 ?? true,
         stage2: value?.stage2 ?? false,
         stage3: value?.stage3 ?? false,
+        stage4: value?.stage4 ?? false,
         observe: value?.observe ?? true,
         recentTurns: value?.recentTurns ?? 6,
         minTokens: value?.minTokens ?? 8192,
@@ -100,7 +106,7 @@ export default function IntelligentMemory() {
                     label='Enable Intelligent Memory'
                     control={<Switch checked={draft.enabled} disabled={busy} onChange={(e) => patch({ enabled: e.target.checked })} />}
                 />
-                <Chip size='small' label={!draft.enabled ? 'Off' : draft.observe ? 'Observe only' : `${active} of 3 enabled`} />
+                <Chip size='small' label={!draft.enabled ? 'Off' : draft.observe ? 'Observe only' : `${active} of 4 enabled`} />
             </Stack>
             <Typography variant='body2' color='text.secondary'>
                 Uses the Upstash memory connected to this chatflow. Turning it off keeps saved settings and bypasses all stages.
@@ -110,7 +116,7 @@ export default function IntelligentMemory() {
                     size='small'
                     variant='outlined'
                     disabled={busy}
-                    onClick={() => patch({ enabled: true, stage1: true, stage2: true, stage3: true, observe: false })}
+                    onClick={() => patch({ enabled: true, stage1: true, stage2: true, stage3: true, stage4: true, observe: false })}
                 >
                     Enable all stages
                 </Button>
@@ -142,10 +148,16 @@ export default function IntelligentMemory() {
                     </Typography>
                 </Box>
             ))}
+            {draft.enabled && draft.stage4 && (
+                <Alert severity='info'>
+                    MAIN only. The worker receives one approved sentence per request, up to 160 characters. Preferences require three
+                    independent examples across two chats. Current instructions take priority.
+                </Alert>
+            )}
             {draft.enabled && draft.stage3 && (
                 <Alert severity='info'>
                     Stores one explicit response preference for up to 30 days. A later preference replaces it. Say “Forget my response
-                    style” to clear it. Saving a new settings revision starts fresh.
+                    style” to clear it. Changing only stage 4 preserves this preference.
                 </Alert>
             )}
             <Divider />
