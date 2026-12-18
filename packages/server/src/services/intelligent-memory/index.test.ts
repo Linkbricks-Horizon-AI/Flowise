@@ -2,7 +2,9 @@ jest.mock('../../utils', () => ({}))
 jest.mock('bullmq', () => ({ Queue: jest.fn() }))
 jest.mock('flowise-components', () => require('../../../../components/src/intelligentMemory/config'))
 import { Queue } from 'bullmq'
+import { authenticateRecord, bankKey, cacheRows, consolidateFacts, openPreview, personalEdit, recallFacts } from './knowledge'
 import { createHmac } from 'crypto'
+import { interval, terms } from './hybrid'
 import { memoryBinding, saveMemorySettings } from './index'
 import { admitMemory, getMemoryAdmission, memoryRunOptions } from './runtime'
 import { preserveDecisionTools } from '../decision-tools'
@@ -308,4 +310,76 @@ it('offers just the existing in-flight archive search for a signed direct miss a
         if (old === undefined) delete process.env.VORA_MEMORY_MAIN_FLOW_ID
         else process.env.VORA_MEMORY_MAIN_FLOW_ID = old
     }
+})
+
+it('ranks recent and archived evidence together without an extra lookup or stale version', async () => {
+    const scope = 'c'.repeat(64)
+    const base = bankKey(scope, 1)
+    const now = Date.now()
+    const sign = (suffix: string, row: object) => JSON.stringify([row, authenticateRecord(key, base + suffix, row)])
+    const source = { at: now - 1000, expiresAt: now + 30000, fingerprint: 'f', event: 'e', session: 's' }
+    const job = consolidateFacts([], personalEdit('제 직업은 개발자입니다')!, source, now)[0]
+    const hot = [sign(':hot', { ...job, vectorId: 'b'.repeat(64) })]
+    const old = consolidateFacts([], personalEdit('내 절친은 가람이야')!, source, now)[0]
+    const pair = (row: typeof old, token: string) => {
+        const [slot, id, archive] = cacheRows(key, base, [{ ...row, vectorId: token.repeat(64) }])[0]
+        return ['v' + archive, 'e' + sign(':directory', { slot, id })]
+    }
+    const pairs = [...pair(old, 'a'), ...pair({ ...job, value: '과거직업' }, 'd')]
+    const redisClient = { eval: jest.fn(async () => [null, null, hot, 2, pairs]) }
+    const runtime = memoryRunOptions(flow({ stage4: true }), session, '내 프로필', { upstashBaseURL: url, redisClient }, scope, undefined)
+        .intelligentMemory!
+    await Promise.resolve()
+    const hint = runtime.personal?.()
+    expect(hint).toContain('개발자')
+    expect(hint).toContain('가람')
+    expect(hint).not.toContain('과거직업')
+    expect(hint).toContain('"supportAtIndex":1')
+    expect(redisClient.eval).toHaveBeenCalledTimes(1)
+    expect(runtime.archiveLookup).toBeUndefined()
+})
+
+it('preserves the occurrence date and evidence count after the source and fast cache expire', () => {
+    const base = bankKey('a'.repeat(64), 1)
+    const now = Date.parse('2026-12-17T05:00:00+09:00')
+    const fact = {
+        subject: 'self',
+        kind: 'decision' as const,
+        label: '결정',
+        value: '한울',
+        cause: '비용',
+        quote: '어제 나는 비용 때문에 한울을 골랐다'
+    }
+    const source = { at: now - 1000, expiresAt: now + 30000, fingerprint: 'source-one', event: 'e', session: 's' }
+    const first = consolidateFacts([], { facts: [fact] }, source, now)
+    const rows = consolidateFacts(first, { facts: [fact] }, { ...source, fingerprint: 'source-two', at: now }, now)
+    const [slot, id, archive] = cacheRows(key, base, [{ ...rows[0], vectorId: 'f'.repeat(64) }])[0]
+    const entry = { slot, id }
+    const pairs = ['v' + archive, 'e' + JSON.stringify([entry, authenticateRecord(key, base + ':directory', entry)])]
+    const later = now + 90000
+    const archived = openPreview(key, base, pairs, later, [])
+    const result = recallFacts(archived, '어제 내가 결정한 이유는?', later)
+    expect(result).toContain('2026-12-16')
+    expect(result).toContain('비용')
+    expect(result).toContain('"supportAtIndex":2')
+    expect(recallFacts(archived, '오늘 내가 결정한 이유는?', later)).toBeUndefined()
+    expect(archive).not.toContain('source-')
+    expect(archive).not.toContain(fact.quote)
+    expect(cacheRows(key, base, archived)[0][2]).toBe(archive)
+})
+
+it('keeps Korean two-character nouns and stable interests when an unrelated date is mentioned', () => {
+    expect(terms('요가 작가 회의 합의 등산을')).toEqual(['요가', '작가', '회의', '합의', '등산'])
+    const at = Date.parse('2026-12-17T05:00:00+09:00')
+    const source = { at, expiresAt: at + 90 * 86400000, fingerprint: 'a', event: 'e', session: 's' }
+    const rows = consolidateFacts(
+        [],
+        { facts: [{ kind: 'interest', subject: 'self', label: '취미', value: '요가', quote: '최근 내 취미는 요가야' }] },
+        source,
+        at
+    )
+    expect(recallFacts(rows, '이번 주말 내 취미로 뭐 할까?', at + 40 * 86400000)).toContain('요가')
+    expect(interval('작년 12월 3일', Date.parse('2027-01-05T05:00:00+09:00'))).toEqual(interval('2026年12月3日', at))
+    for (const q of ['昨日', '昨天', 'yesterday', 'gestern', 'hier', 'ayer', 'ieri', 'ontem', 'вчера', 'أمس'])
+        expect(interval(q, at)).toEqual(interval('어제', at))
 })

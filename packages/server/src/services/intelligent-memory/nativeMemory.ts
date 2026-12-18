@@ -97,6 +97,67 @@ const fixed = new Map<string, Kind>([
     ['เพื่อนสนิทของฉันชื่ออะไร', 'bestFriend']
 ])
 
+// The tool fallback already accepts direct Korean and English lookups. Give these
+// unambiguous subjects the same signed topic key and bounded cold lookup as other languages.
+const directSubjects: [Kind, RegExp][] = [
+    ['bestFriend', /^(?:가장친한친구|제일친한친구|젤ㄹ?친한친구|절친|베프|bestfriend|closestfriend)$/],
+    ['name', /^(?:이름|name)$/],
+    ['occupation', /^(?:직업|job|profession)$/],
+    ['organization', /^(?:직장|회사|company)$/],
+    ['location', /^(?:사는곳|거주도시)$/],
+    ['project', /^(?:프로젝트|project)$/],
+    ['food', /^(?:(?:가장)?좋아하는음식|favoritefood)$/],
+    ['interest', /^(?:취미|hobby)$/],
+    ['goal', /^목표$/]
+]
+function singleSubject(q: string): Kind | undefined {
+    const compact = q.replace(/ /g, '').replace(/[?!.。]?(?:이름만말해줘|이름만알려줘|단서가없다면모름이라고해줘|간단히답해줘)$/, '')
+    const ko =
+        /^(?:나의|내가|내|저의|제가|제|우리)(?:말했던|알려준|담당하는|진행중인|담당중인|현재)?(.+?)(?:의?이름)?(?:이|가|은|는)?(?:누구|누구야|누구지|누구였지|뭐야|뭐지|뭐였지|뭐니|무엇인가요|어디야|기억나|알려줘|말해줘|어떻게돼|어떻게되지)?$/u
+    const en = /^(?:whois|whatis|what's|who's|doyouremember)my(.+?)(?:'sname|name)?$/
+    const subject = (ko.exec(compact) || en.exec(compact))?.[1]
+    return subject ? directSubjects.find(([, pattern]) => pattern.test(subject))?.[0] : undefined
+}
+
+// Whole questions only. An instruction to send or share a profile must remain on the tool path.
+const profiles = new Set([
+    '나에 대해 무엇을 기억해',
+    '나에 대해 뭘 기억해',
+    '나에 대해 알고 있는 걸 알려줘',
+    '내 프로필',
+    '내 프로필 알려줘',
+    'what do you remember about me',
+    'what do you know about me',
+    'my profile',
+    '私について何を覚えていますか',
+    '私について何を知っていますか',
+    '私のプロフィール',
+    '你记得我什么',
+    '你对我了解多少',
+    '你還記得我什麼',
+    'was weißt du über mich',
+    'was weisst du über mich',
+    'qué sabes de mí',
+    'que sais-tu de moi',
+    'cosa sai di me',
+    'o que você sabe sobre mim',
+    'что ты знаешь обо мне',
+    'ماذا تعرف عني',
+    'आप मेरे बारे में क्या जानते हैं'
+])
+export function directProfile(question: string): boolean {
+    return (
+        question.length <= 150 &&
+        !/[\p{C}@]/u.test(question) &&
+        profiles.has(
+            fold(question)
+                .replace(/^¿/, '')
+                .replace(/[?؟!。.]$/u, '')
+                .trim()
+        )
+    )
+}
+
 export function directTopic(question: string): Kind | undefined {
     if (question.length > 150 || /[\p{C}@]/u.test(question)) return
     const q = fold(question)
@@ -104,6 +165,8 @@ export function directTopic(question: string): Kind | undefined {
         .replace(/[?؟!。.]$/u, '')
         .trim()
     if (fixed.has(q)) return fixed.get(q)
+    const subject = singleSubject(q)
+    if (subject) return subject
     for (const form of forms) {
         const noun = form.exec(q)?.[1]
         if (noun && topics.has(noun)) return topics.get(noun)
@@ -117,13 +180,15 @@ export function nativeForget(text: string) {
         .replace(/[.!。]$/u, '')
         .trim()
     if (
-        /^(?:bitte )?(?:vergiss (?:alles über mich|alle meine (?:persönlichen )?erinnerungen|alle meine gespeicherten informationen)|lösche alle meine (?:persönlichen )?erinnerungen|(?:请|請)?(?:忘记|忘掉|删除|清空|忘記|刪除)我(?:的)?(?:所有|全部)(?:的)?(?:个人|個人)?(?:记忆|記憶)|私の(?:個人)?(?:記憶|メモリ)を(?:すべて|全部|全て)(?:消して|削除して|忘れて)(?:ください)?|olvida todos mis recuerdos|olvida todo sobre mí|oublie tout ce que tu sais sur moi|esqueça tudo sobre mim|забудь всё обо мне|انس كل شيء عني)$/u.test(
+        /^(?:bitte )?(?:vergiss (?:alles über mich|alle meine (?:persönlichen )?erinnerungen|alle meine gespeicherten informationen)|lösche alle meine (?:persönlichen )?erinnerungen|(?:请|請)?(?:忘记|忘掉|删除|清空|忘記|刪除)我(?:的)?(?:所有|全部)(?:的)?(?:个人|個人)?(?:记忆|記憶)|私の(?:個人)?(?:記憶|メモリ)を(?:すべて|全部|全て)(?:消して|削除して|忘れて)(?:ください)?|olvida todos mis recuerdos|olvida todo sobre mí|oublie tout ce que tu sais sur moi|esqueça tudo sobre mim|dimentica tutto su di me|забудь всё обо мне|انس كل شيء عني)$/u.test(
             q
         )
     )
         return '*'
     for (const command of [
         /^(?:bitte )?vergiss mein(?:e|en|er|es)? (.+)$/,
+        /^dimentica (?:il mio|la mia) (.+)$/,
+        /^انس (اسمي|صديقي المقرب|مشروعي|هوايتي|مهنتي|شركتي|مدينتي)$/u,
         /^(?:请|請)?(?:忘记|忘記|忘掉)我(?:的)?(.+?)(?:的名字)?$/,
         /^私の(.+?)(?:の名前)?を忘れて(?:ください)?$/,
         /^olvida (?:a )?mi (.+)$/,

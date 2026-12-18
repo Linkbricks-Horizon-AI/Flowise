@@ -13,7 +13,7 @@ export const terms = (s: string) =>
             .match(/[\p{L}\p{M}\p{N}]+/gu) || []
     )
         .slice(0, 36)
-        .map((w) => w.replace(/(?<=[가-힣])(?:에서|으로|에요|에게|은|는|을|를|이|가|의|와|과|로|에)$/, ''))
+        .map((w) => w.replace(/(?<=[가-힣]{2})(?:에서|으로|에요|에게|은|는|을|를|이|가|의|와|과|로|에)$/, ''))
         .filter(
             (w) =>
                 w.length > 1 &&
@@ -72,21 +72,26 @@ export function interval(input: string, at: number): [number, number] | undefine
         const t = Date.UTC(+iso[1], +iso[2] - 1, +iso[3]) - kst
         return [t, t + day]
     }
-    const md = /(?:(20\d\d)\s*년\s*)?(\d{1,2})\s*월(?:\s*(\d{1,2})\s*일)?/.exec(input)
+    const md = /(?:(20\d\d)\s*[년年]\s*)?(\d{1,2})\s*[월月](?:\s*(\d{1,2})\s*[일日])?/.exec(input)
     if (md && +md[2] >= 1 && +md[2] <= 12) {
-        const y = md[1] ? +md[1] : year
+        const past = /작년|지난해|last year/i.test(input)
+        const next = /내년|next year/i.test(input)
+        const y = md[1] ? +md[1] : past ? year - 1 : next ? year + 1 : year
         if (!md[3]) return months(y, +md[2] - 1)
         const t = Date.UTC(y, +md[2] - 1, +md[3]) - kst
         return [t, t + day]
     }
-    if (/(?:지난달|지난 달|저번달|last month)/i.test(input)) return months(year, month - 1)
-    if (/이번 달|이번달|this month/i.test(input)) return months(year, month)
+    if (/(?:지난달|지난 달|저번달|先月|上个月|上個月|last month|letzten monat|mes pasado|mois dernier)/i.test(input))
+        return months(year, month - 1)
+    if (/이번 달|이번달|今月|这个月|這個月|this month|diesen monat|este mes|ce mois/i.test(input)) return months(year, month)
     if (/다음 달|다음달|next month/i.test(input)) return months(year, month + 1)
-    if (/지난\s*주|저번\s*주|last week/i.test(input)) return dateRange(-7 - ((date.getUTCDay() + 6) % 7), 7)
-    if (/이번\s*주|this week/i.test(input)) return dateRange(-((date.getUTCDay() + 6) % 7), 7)
-    if (/어제|yesterday/i.test(input)) return dateRange(-1)
-    if (/오늘|today/i.test(input)) return dateRange(0)
-    if (/내일|tomorrow/i.test(input)) return dateRange(1)
+    if (/지난\s*주|저번\s*주|先週|上周|上週|last week|letzte woche|semana pasada|semaine dernière/i.test(input))
+        return dateRange(-7 - ((date.getUTCDay() + 6) % 7), 7)
+    if (/이번\s*주|今週|本周|這週|this week|diese woche|esta semana|cette semaine/i.test(input))
+        return dateRange(-((date.getUTCDay() + 6) % 7), 7)
+    if (/어제|昨日|昨天|yesterday|gestern|\bhier\b|\bayer\b|\bieri\b|ontem|вчера|أمس/i.test(input)) return dateRange(-1)
+    if (/오늘|今日|今天|today|heute|aujourd[’']hui|\bhoy\b|oggi|hoje|сегодня|اليوم/i.test(input)) return dateRange(0)
+    if (/내일|明日|明天|tomorrow|demain|domani|amanhã|завтра|غدًا/i.test(input)) return dateRange(1)
     if (/작년|지난해|last year/i.test(input)) return months(year - 1, 0, 12)
     if (/최근|recently/i.test(input)) return dateRange(-29, 30)
     const y = /(20\d\d)\s*년/.exec(input)
@@ -105,9 +110,13 @@ export function indexObservation(r: Observation) {
         : ['goal', 'routine'].includes(r.kind)
         ? 'plans'
         : 'preferences'
-    const time = interval(r.when || r.excerpt || '', r.at)
+    // The signed archive intentionally omits the excerpt that may have supplied the date.
+    const dated = r.kind === 'event' || r.kind === 'decision'
+    const time = r.time ?? interval(r.when || (dated ? r.excerpt : '') || '', r.at)
     return { ...r, group, vector: embedding(textOf(r)).toString('base64'), time }
 }
+// Archived observations have no live source ids. Keep historical and live support distinct.
+const support = (row: Observation, now: number) => row.supportAtIndex ?? row.proofs.filter((p) => p.until > now).length
 type Match = { r: Observation; score: number }
 export function fuse(lists: number[][]) {
     const scores = new Map<number, number>()
@@ -125,7 +134,8 @@ export function hybridRank(ranked: Match[], question: string, now: number, perso
     const linked = new Set<string>()
     const causeQuery = /이유|왜|때문|원인|why|cause/i.test(question)
     const allowed = ranked.map(({ r, score }, i) => {
-        if (range && r.time && (r.time[1] <= range[0] || r.time[0] >= range[1])) return false
+        if (range && r.time && (r.kind === 'event' || r.kind === 'decision') && (r.time[1] <= range[0] || r.time[0] >= range[1]))
+            return false
         if (range && !r.time && ['event', 'decision'].includes(r.kind) && !(range[0] <= r.at && r.at < range[1])) return false
         if (!score && r.subject !== 'self' && !query.includes(r.subject.toLowerCase())) return false
         if (!score && ['name', 'relationship', 'bestFriend', 'occupation', 'organization', 'pet', 'location'].includes(r.kind)) return false
@@ -175,11 +185,15 @@ export function hybridRank(ranked: Match[], question: string, now: number, perso
         .map(([i, s]) => {
             const x = scores[i]
             const { r } = ranked[i]
-            const support = r.proofs.filter((p) => p.until > now).length
             return {
                 r,
                 score:
-                    s * 60 + Math.min(4, x.graph / 3) + x.semantic * 0.65 + Math.min(1, x.bm / 4) + x.time * 2 + Math.min(3, support) * 0.1
+                    s * 60 +
+                    Math.min(4, x.graph / 3) +
+                    x.semantic * 0.65 +
+                    Math.min(1, x.bm / 4) +
+                    x.time * 2 +
+                    Math.min(3, support(r, now)) * 0.1
             }
         })
         .sort((a, b) => b.score - a.score)
@@ -188,12 +202,7 @@ export function reflect(ranked: Match[], question: string, now: number, names: R
     const evidence = /근거|언제|왜|이유|출처|발언|when|why|source|evidence/i.test(question)
     const facts: unknown[][] = []
     const counts = new Map<string, number>()
-    if (overview)
-        ranked.sort(
-            (a, b) =>
-                Math.min(3, b.r.proofs.filter((x) => x.until > now).length) - Math.min(3, a.r.proofs.filter((x) => x.until > now).length) ||
-                b.score - a.score
-        )
+    if (overview) ranked.sort((a, b) => Math.min(3, support(b.r, now)) - Math.min(3, support(a.r, now)) || b.score - a.score)
     let budget = overview ? 1000 : 620
     for (const { r } of ranked) {
         if (facts.length >= (overview ? 6 : 4)) break
@@ -201,7 +210,9 @@ export function reflect(ranked: Match[], question: string, now: number, names: R
         if (overview && (counts.get(group) || 0) >= 2) continue
         counts.set(group, (counts.get(group) || 0) + 1)
         const row: unknown[] = [r.subject, /[가-힣]/u.test(question) ? names[r.kind] : r.kind, r.label, r.value]
-        if (overview) row.push({ group, rank: r.modelRank, support: r.proofs.filter((p) => p.until > now).length })
+        const historical = r.supportAtIndex
+        if (overview)
+            row.push({ group, rank: r.modelRank, ...(r.proofs.length ? { support: support(r, now) } : { supportAtIndex: historical }) })
         if (r.when || r.cause || r.time)
             row.push({
                 when: r.when,
@@ -209,7 +220,10 @@ export function reflect(ranked: Match[], question: string, now: number, names: R
                 period: r.time ? r.time.map((v, i) => new Date(v - i + kst).toISOString().slice(0, 10)) : undefined
             })
         if (evidence)
-            row.push({ recorded: new Date(r.at + kst).toISOString().slice(0, 10), proofs: r.proofs.filter((p) => p.until > now).length })
+            row.push({
+                recorded: new Date(r.at + kst).toISOString().slice(0, 10),
+                ...(r.proofs.length ? { proofs: support(r, now) } : { supportAtIndex: historical })
+            })
         const length = JSON.stringify(row).length
         if (length > budget) continue
         budget -= length

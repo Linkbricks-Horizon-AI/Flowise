@@ -1,12 +1,13 @@
 import { createDecipheriv, createHmac, randomBytes } from 'crypto'
 import { hybridRank, indexObservation, reflect, terms } from './hybrid'
 import type { Source } from './adaptive'
-import { directTopic, explicitFriend, nativeForget } from './nativeMemory'
+import { directProfile, directTopic, explicitFriend, nativeForget } from './nativeMemory'
 import { Fact, grounded, safeField, safeStatement, blocksPersonalRecall } from './factPolicy'
 
 type Kind = Fact['kind']
 export type Observation = Omit<Fact, 'quote'> & {
     modelRank?: number
+    supportAtIndex?: number
     group?: string
     vector?: string
     time?: [number, number]
@@ -18,7 +19,7 @@ export type Observation = Omit<Fact, 'quote'> & {
     proofs: { id: string; until: number }[]
 }
 type Store = (...command: (string | number)[]) => Promise<any>
-type Change = { facts: Fact[]; forget?: string }
+type Change = { facts: Fact[]; forget?: string; retireSlot?: string }
 const maxRows = 48
 type Barrier = { at: number; tag: string }
 const canonical = (s: string) => {
@@ -112,7 +113,7 @@ export function personalEdit(text: string): Change | undefined {
         )
             return
         const m =
-            /^(?:내(?:가 말한|가 알려준|가 저장한)?\s*|나의\s*|제\s*)?([가-힣a-zA-Z ]{2,55}?)(?:을|를|은|는)?\s*(?:잊어버려|잊어|지워|삭제해|초기화해)(?:줘| 줘|주세요| 주세요)?$|^forget (?:my )?([a-zA-Z ]{2,55})$/i.exec(
+            /^(?:내(?:가 말한|가 알려준|가 저장한)?\s*|나의\s*|제\s*)?([가-힣a-zA-Z ]{2,55}?)(?:을|를|은|는)?\s*(?:잊어버려|잊어|지워|삭제해|초기화해)(?:\s*(?:줘요?|주세요|줄래요?))?$|^forget (?:my )?([a-zA-Z ]{2,55})$/i.exec(
                 q
             )
         if (!m) return
@@ -125,6 +126,13 @@ export function personalEdit(text: string): Change | undefined {
         )
             return { facts: [], forget: '*' }
         if (/메시지|채팅|답변|응답|위 내용|파일|대화/.test(target)) return
+        // Resolve a qualified erasure to a single self-owned slot, including older directory
+        // entries that no longer have a Redis observation. Never erase by value alone here.
+        const qualified = /^([가-힣a-zA-Z]{2,24})\s+(프로젝트|취미)$/.exec(target)
+        if (qualified && /잊어/.test(q)) {
+            const kind = qualified[2] === '프로젝트' ? 'project' : 'interest'
+            return { facts: [], forget: target, retireSlot: slot({ subject: 'self', kind, label: qualified[2], value: qualified[1] }) }
+        }
         return { facts: [], forget: target }
     }
     if (
@@ -161,11 +169,12 @@ export function personalEdit(text: string): Change | undefined {
                 before
             )
         )
-            return
+            continue
         if (kind === 'food' && !/좋아하는|favou?rite/i.test(before)) return
         let rest = self.slice(found.index + found[0].length)
         const part = /^(?:\s*(?:의\s*)?(?:이름|성함)?\s*(?:은|는|이|가|:)\s*|\s+(?:is|named)\s+)(.+)$/i.exec(rest)
         if (!part) return
+        const replacement = /^(\S{2,24}?)(?:가|이) 아니라\s+/.exec(part[1])
         rest = part[1].replace(/^.{1,24}?(?:가 아니라|이 아니라|말고)\s*/, '').replace(/(?:으로|로)\s*바뀌었어$/, '')
         if (
             /(?:했어|했어요|했는데|이래|인 듯|잊어|했지|입니다만|졌어|없어|하네|중이야|할래|해 줘|된다|한다|한대|했다|한다|했어요|할게|일까|하는|랑|에게|란다|아니다|아니야|한다|중이다|했음|같은|싶어|싶다|였다|었어|았어|였어|구나|있다|합니다|인가|였는데|살아|하자|해요|있어요|하는데|바꿔줘|바꾸자)$/i.test(
@@ -194,7 +203,12 @@ export function personalEdit(text: string): Change | undefined {
         if (['bestFriend', 'relationship', 'pet', 'name'].includes(kind) && !/^([가-힣]{1,10}|[a-zA-Z .'-]{2,36})$/.test(value)) return
         if (kind === 'occupation' && value.includes(' ')) return
         const fact = { kind, subject: 'self', label: found[0], value, quote: q }
-        return grounded(text, fact) ? { facts: [fact] } : undefined
+        if (!grounded(text, fact)) return
+        if (replacement && (kind === 'project' || kind === 'interest') && safeField(replacement[1])) {
+            const prior = slot({ ...fact, value: replacement[1] })
+            if (prior !== slot(fact)) return { facts: [fact], retireSlot: prior }
+        }
+        return { facts: [fact] }
     }
     return
 }
@@ -210,8 +224,10 @@ const slot = (o: Omit<Fact, 'quote'>) =>
     ].join('/')
 export function consolidateFacts(old: Observation[], change: Change, source: Source, now: number) {
     const rows = new Map(old.filter((r) => r.until > now).map((r) => [slot(r), r]))
+    const retired = change.retireSlot && rows.get(change.retireSlot)
+    if (change.retireSlot && retired && retired.at <= source.at) rows.delete(change.retireSlot)
     const erase = change.forget
-    if (erase) {
+    if (erase && !change.retireSlot) {
         const matches = new Set<string>()
         for (const [key, o] of rows) {
             const target = norm(erase).replace(/(?:에대한기억|에관한기억|의기억|관련기억|정보|기억)$/, '')
@@ -295,9 +311,9 @@ export function recallFacts(rows: Observation[], question: string, now: number):
     const topic = directTopic(question)
     const q = norm(question)
     if (!q) return
-    const overview = /내 업무 특성|내 성향|내 업무 스타일|나에 대해|나에 관해|나를 소개|내 프로필|내 정보|about me|my profile/i.test(
-        question
-    )
+    const overview =
+        directProfile(question) ||
+        /내 업무 특성|내 성향|내 업무 스타일|나에 대해|나에 관해|나를 소개|내 프로필|내 정보|about me|my profile/i.test(question)
     const asksPersonal =
         !!topic ||
         overview ||
@@ -509,14 +525,21 @@ export async function updateBank(
         // Only block older in-flight jobs matching a forgotten fact. A late job for another topic is still valid.
         const markers: Barrier[] = JSON.parse(version.split('/')[2] || '[]')
         let guards = markers.filter((x) => now - x.at < 1250000)
-        const facts = change.facts.filter((o) => !guards.some((g) => g.at >= source.at && targets(o).some((t) => tag(t) === g.tag)))
+        const facts = change.facts.filter(
+            (o) => !guards.some((g) => g.at >= source.at && [...targets(o), slot(o)].some((t) => tag(t) === g.tag))
+        )
+        if (change.retireSlot && change.facts.length && !facts.length) return false
         const updated = consolidateFacts(rows, { ...change, facts }, source, now)
         if (change.forget === '*') guards = guards.filter((g) => g.at > source.at)
-        else if (change.forget) {
-            const tags = new Set([
-                canonical(change.forget),
-                ...rows.filter((r) => !updated.some((u) => slot(u) === slot(r))).map((o) => canonical(o.value))
-            ])
+        else if (change.retireSlot || change.forget) {
+            const tags = new Set(
+                change.retireSlot
+                    ? [change.retireSlot]
+                    : [
+                          canonical(change.forget!),
+                          ...rows.filter((r) => !updated.some((u) => slot(u) === slot(r))).map((o) => canonical(o.value))
+                      ]
+            )
             for (const t of tags) {
                 const code = tag(t)
                 const previous = guards.find((g) => g.tag === code)
@@ -555,13 +578,18 @@ export async function updateBank(
         }
         const fresh = updated.filter((row) => row.vectorId && !rows.some((prev) => prev.vectorId === row.vectorId))
         const additions = t.member ? fresh.map((row) => entryFor(secret, base, row)) : []
-        const old = t.member ? await directory(store, secret, base, change.forget ? undefined : additions.map((e) => e.slot)) : []
+        const retiredField = change.retireSlot && authenticateRecord(secret, base, ['topic', change.retireSlot])
+        const fields = additions.map((e) => e.slot)
+        if (retiredField) fields.push(retiredField)
+        const old = t.member ? await directory(store, secret, base, change.forget && !retiredField ? undefined : fields) : []
         if (!change.forget && old.some((e) => e.at >= source.at)) return false
         const erased = change.forget
         const wanted = erased && authenticateRecord(secret, base, ['erase', canonical(erased)])
         const sameSubject = new Set(old.filter((e) => wanted && e.at <= source.at && e.tags.includes(wanted)).map((e) => e.value))
         const dropped = old.filter(
-            (e) => e.at <= source.at && (!erased || erased === '*' || e.tags.includes(wanted!) || sameSubject.has(e.subject))
+            (e) =>
+                e.at <= source.at &&
+                (!erased || e.slot === retiredField || erased === '*' || e.tags.includes(wanted!) || sameSubject.has(e.subject))
         )
         if (dropped.length) matched = true
         const removed = new Map<string, number>()
@@ -569,7 +597,8 @@ export async function updateBank(
         for (const row of rows) {
             if (!row.vectorId || updated.some((o) => o.vectorId === row.vectorId)) continue
             // Eviction from the 48-row working set is not a user request to forget.
-            if (change.forget || fresh.some((o) => slot(row) === slot(o))) removed.set(row.vectorId, row.until)
+            if (change.forget || slot(row) === change.retireSlot || fresh.some((o) => slot(row) === slot(o)))
+                removed.set(row.vectorId, row.until)
         }
         const removals: VectorChange[] = Array.from(removed, ([id, until]) => ({
             op: 'remove',
@@ -847,7 +876,9 @@ export async function drainRetired(store: Store, secret: string, outbox: string)
 // Only the exact approved facts are sent to Vector. Omit the surrounding sentence, chat id and proof ids.
 function archiveFact(secret: string, base: string, row: Observation) {
     const { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank } = row
-    const fact = { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank }
+    // Retain the number of independent statements at consolidation, never their ids or contents.
+    const supportAtIndex = row.supportAtIndex ?? (row.proofs.length || undefined)
+    const fact = { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank, supportAtIndex }
     return JSON.stringify([fact, authenticateRecord(secret, base + ':archive', fact)])
 }
 function unpackArchive(secret: string, base: string, items: unknown[], now: number): Observation[] {
@@ -868,6 +899,7 @@ function unpackArchive(secret: string, base: string, items: unknown[], now: numb
 export function openPreview(secret: string, base: string, pairs: unknown, now: number, hot: Observation[], limit = 48): Observation[] {
     if (!Array.isArray(pairs)) return []
     const seen = new Set(hot.map((o) => o.vectorId))
+    const occupied = new Set(hot.map(slot))
     const current: Observation[] = []
     for (let i = 0; i < Math.min(pairs.length, limit * 2) && current.length + hot.length < limit; i += 2) {
         const pair = [pairs[i], pairs[i + 1]]
@@ -876,7 +908,8 @@ export function openPreview(secret: string, base: string, pairs: unknown, now: n
             const entry = parseEntry(secret, base, pair[1].slice(1))
             if (seen.has(entry.id)) continue
             const [o] = unpackArchive(secret, base, [pair[0].slice(1)], now)
-            if (!o || o.vectorId !== entry.id || topic(secret, base, o) !== entry.slot) continue
+            if (!o || o.vectorId !== entry.id || topic(secret, base, o) !== entry.slot || occupied.has(slot(o))) continue
+            occupied.add(slot(o))
             current.push(o)
             seen.add(entry.id)
         } catch {

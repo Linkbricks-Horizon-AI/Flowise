@@ -1,4 +1,4 @@
-import { directTopic } from './nativeMemory'
+import { directProfile, directTopic } from './nativeMemory'
 import { Queue } from 'bullmq'
 import { safeStatement } from './factPolicy'
 import { embedding, terms } from './hybrid'
@@ -149,12 +149,13 @@ export function memoryRunOptions(
             if (c.stage4) {
                 runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
                 const edit = personalEdit(question)
-                runtime.directRecall = !!directTopic(question)
+                runtime.directRecall = !!directTopic(question) || directProfile(question)
                 if (
                     edit ||
-                    (/기억해|잊어줘|지워줘|\b(?:remember that|forget|merke dir|merk dir|bitte merken|recuerda|lembre|retiens)\b|(?<!\p{L})запомни(?!\p{L})|记住|記住|覚えて/iu.test(
-                        question
-                    ) &&
+                    (!runtime.directRecall &&
+                        /기억해|잊어줘|지워줘|\b(?:remember that|forget|merke dir|merk dir|bitte merken|recuerda|lembre|retiens)\b|(?<!\p{L})запомни(?!\p{L})|记住|記住|覚えて/iu.test(
+                            question
+                        ) &&
                         !/[?？]/.test(question))
                 ) {
                     runtime.notice = edit?.forget
@@ -176,14 +177,13 @@ export function memoryRunOptions(
                         const facts = openFacts(value[2], secret, base)
                         const now = Date.now()
                         // Keep recent facts and the original CPU budget. Match older items separately on a miss.
-                        if (facts.length) {
-                            hint = recallFacts(facts, question, now)
-                            validBefore = Math.min(...facts.filter((o) => o.until > now).map((o) => o.until))
-                        }
-                        const preview = !hint && !runtime.notice ? openPreview(secret, base, value[4], now, facts, limit) : []
-                        if (preview.length) {
-                            hint = recallFacts(preview, question, now)
-                            validBefore = now + 5000
+                        // Both tiers were read in the same Redis snapshot. Rank once so a recent
+                        // match cannot hide a complementary fact from an earlier conversation.
+                        const preview = runtime.notice ? [] : openPreview(secret, base, value[4], now, facts, limit)
+                        const available = [...facts, ...preview].filter((row) => row.until > now)
+                        if (available.length && !runtime.notice) {
+                            hint = recallFacts(available, question, now)
+                            validBefore = Math.min(...available.map((row) => row.until))
                         }
                         if (!hint && !runtime.notice && Number(value[3]) > facts.length + preview.length && flow.id) {
                             const started = performance.now()
@@ -245,6 +245,7 @@ async function searchArchive(
         !process.env.REDIS_URL ||
         !safeStatement(question.replace(/[?？؟¿]/g, ' ')) ||
         (!topic &&
+            !directProfile(question) &&
             !/(?:내|나의|저의|제 |우리|친구|절친|기억|평소|성향|좋아|취미|업무|담당|직업|프로젝트|\b(?:my|me|our)\b)/i.test(question))
     )
         return

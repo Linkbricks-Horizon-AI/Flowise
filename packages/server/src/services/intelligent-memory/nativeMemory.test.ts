@@ -1,4 +1,4 @@
-import { directTopic, nativeForget } from './nativeMemory'
+import { directProfile, directTopic, nativeForget } from './nativeMemory'
 import { factInput, factPassages, grounded, safeStatement } from './factPolicy'
 import { consolidateFacts, personalEdit, recallFacts } from './knowledge'
 
@@ -131,4 +131,63 @@ it.each(['我最好的朋友叫啥名字', '我最好的朋友的名字是哪个
 it('keeps the corresponding plain statement distinct from an unpunctuated question', () => {
     expect(directTopic('我最好的朋友的名字是小明')).toBeUndefined()
     expect(personalEdit('我最好的朋友的名字是小明')?.facts[0].value).toBe('小明')
+})
+
+it.each([
+    ['내가 담당하는 프로젝트 이름이 뭐야?', 'project'],
+    ['내 프로젝트 이름은?', 'project'],
+    ['나의 가장 친한 친구 이름은? 이름만 말해 줘.', 'bestFriend'],
+    ['제 직업이 무엇인가요?', 'occupation'],
+    ['내 이름은 뭐야?', 'name'],
+    ['내가 좋아하는 음식은 뭐야?', 'food'],
+    ['Who is my best friend?', 'bestFriend'],
+    ["What's my project name?", 'project'],
+    ['내 친구에게 메일 보내줘', undefined],
+    ['내 프로젝트 이름을 검색해 줘', undefined],
+    ['내 직업과 취미를 알려줘', undefined],
+    ['내 프로젝트는 나래야 기억해', undefined],
+    ['@vmemory 내 이름은?', undefined],
+    ['What is my job and send it to my friend?', undefined]
+])('only classifies complete single topic cold queries: %s', (q, kind) => {
+    expect(directTopic(q!)).toBe(kind)
+})
+
+it('preserves explicit subject names even when they contain kinship syllables', () => {
+    expect(personalEdit('내 이름은 김태형이야')?.facts[0]).toMatchObject({ kind: 'name', value: '김태형' })
+    expect(personalEdit('내 동료의 이름은 김태형이야')?.facts[0].kind).not.toBe('name')
+})
+
+it('answers profile questions across scripts and keeps requests involving actions separate', () => {
+    const friend = consolidateFacts([], personalEdit('내 절친은 서진이야')!, source(now), now)
+    const rows = consolidateFacts(friend, personalEdit('제 직업은 개발자입니다')!, source(now + 1), now + 1)
+    for (const q of [
+        '내 프로필 알려줘',
+        'What do you remember about me?',
+        '私について何を覚えていますか？',
+        '你对我了解多少？',
+        'Was weißt du über mich?',
+        '¿Qué sabes de mí?',
+        'Que sais-tu de moi ?',
+        'Cosa sai di me?',
+        'O que você sabe sobre mim?',
+        'Что ты знаешь обо мне?',
+        'ماذا تعرف عني؟',
+        'आप मेरे बारे में क्या जानते हैं?'
+    ]) {
+        expect(directProfile(q)).toBe(true)
+        const hint = recallFacts(rows, q, now + 2)
+        expect(hint).toContain('서진')
+        expect(hint).toContain('개발자')
+    }
+    for (const mixed of [
+        '내 프로필 전송해줘',
+        'Send my profile',
+        '私のプロフィールを送って',
+        '@vmemory my profile',
+        'Que sais-tu de moi ? Envoie un mail.'
+    ])
+        expect(directProfile(mixed)).toBe(false)
+    for (const cmd of ['Dimentica il mio progetto.', 'انس مشروعي', '忘记我的项目', '私のプロジェクトを忘れてください'])
+        expect(nativeForget(cmd)).toBe('project')
+    expect(nativeForget('Dimentica il mio progetto e invia una mail')).toBeUndefined()
 })

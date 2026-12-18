@@ -224,3 +224,41 @@ it('keeps the signed, owner-bound Vector fact readable after Redis expiry and re
     fields.clear()
     expect(await resolveArchive(store, secret, base, [claim.archive], later)).toEqual([])
 })
+
+it.each([false, true])('retires only a named project across a correction and targeted erasure, archived=%s', async (archived) => {
+    const base = bankKey('user', 1)
+    const fields = new Map<string, string>()
+    let state: [string, string[]] = ['', []]
+    const store = async (...args: any[]) => {
+        if (args[0] === 'HMGET') return args.slice(2).map((f) => fields.get(f))
+        if (args[2] === 1) return state
+        const data = args.slice(3 + args[2])
+        state = [data[5], JSON.parse(data[4]).map((r: any) => r.data)]
+        for (const field of JSON.parse(data[16])) fields.delete(field)
+        for (const [field, entry] of JSON.parse(data[17])) fields.set(field, entry)
+        return 1
+    }
+    const values = () => openFacts(state[1], 'secret', base).map((o) => o.value)
+    const spec = { scope: 'user', revision: 1, session: 'session', position: 1, member: 'member', outbox: 'outbox' }
+    const changes: VectorChange[] = []
+    const write = (q: string, n: number) =>
+        updateBank(store, 'secret', { ...spec, source: src(n) }, 'raw', personalEdit(q)!, undefined, (op) => changes.push(op))
+    await write('내 프로젝트는 한울이야', -9)
+    await write('내 프로젝트는 오로라야', -8)
+    const old = changes.at(-1)!.id
+    expect(fields.size).toBe(2)
+    if (archived) state = [state[0], []]
+    await write('정정, 내 프로젝트는 오로라가 아니라 소나무야', -5)
+    expect(changes).toContainEqual(expect.objectContaining({ op: 'remove', id: old }))
+    expect(values()).not.toContain('오로라')
+    expect(values()).toContain('소나무')
+    expect(fields.size).toBe(2)
+    await write('내 프로젝트는 오로라야', -6)
+    expect(values()).not.toContain('오로라')
+    if (archived) state = [state[0], []]
+    expect(await write('소나무 프로젝트 잊어줘요', -2)).toBe(true)
+    expect(fields.size).toBe(1)
+    expect(values()).not.toContain('소나무')
+    expect(changes.filter((op) => op.op === 'remove')).toHaveLength(2)
+    if (!archived) expect(values()).toEqual(['한울'])
+})
