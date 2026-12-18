@@ -433,7 +433,7 @@ async function searchArchive(
                 )
             if (!anchor) return
             const missing = (focuses[goal] || []).filter((k) => !rows.some((r) => r.kind === k))
-            if (!missing.length && rows.some((r) => r.cause)) return
+            if (!missing.length && (goal !== 'decisions' || rows.some((r) => r.kind === 'decision' && r.cause))) return
             query = [anchor.value, ...(anchor.aliases || [])].join(' ')
             focus = missing.length ? missing : [anchor.kind]
             prior = rows

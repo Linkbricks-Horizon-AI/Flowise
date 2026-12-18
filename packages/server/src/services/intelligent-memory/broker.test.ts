@@ -92,6 +92,7 @@ it('binds each background page decision to the live owner, membership, generatio
             { at: now - i, expiresAt: now + 60000, session: 's', event: 'e', fingerprint: 'do-not-publish' },
             now
         )[0],
+        supportAtIndex: i ? 21 : 0,
         vectorId: String(i).repeat(64)
     }))
     const blobs = rows.map((r) => JSON.stringify([r, authenticateRecord(secret, base + ':hot', r)]))
@@ -111,7 +112,7 @@ it('binds each background page decision to the live owner, membership, generatio
     expect(store).not.toHaveBeenCalled()
     const claim = await observationTask(policy, ticket, false)
     if (!('items' in claim)) throw Error('missing model source')
-    expect(claim.items).toHaveLength(2)
+    expect(claim.items.map((r) => r.support)).toEqual([1, 8])
     expect(JSON.stringify(claim)).not.toMatch(/do-not-publish|session|vectorId|excerpt|quote/)
     const result = {
         ...ticket,

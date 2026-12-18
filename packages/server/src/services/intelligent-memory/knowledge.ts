@@ -614,13 +614,21 @@ export async function updateBank(
                   const room = authenticateRecord(secret, base, ['independent-room', entry.slot, source.session])
                   const witness = authenticateRecord(secret, base, ['independent-text', entry.slot, source.fingerprint])
                   if (!evidence.some(([s, f]) => s === room || f === witness)) evidence.push([room, witness])
+                  // Older receipts have no independent-room digests. Keep a floor,
+                  // never add their count to the independently observed witnesses.
+                  if (same)
+                      entry.legacySupport =
+                          prior?.legacySupport ??
+                          (!prior?.witnesses
+                              ? rows.find((r) => r.vectorId === prior?.id)?.proofs.filter((p) => p.until > now).length
+                              : undefined)
                   entry.witnesses = evidence.slice(-8)
                   entry.first = same ? prior?.first ?? prior?.at ?? row.at : row.at
                   entry.revisedAt = same ? prior?.revisedAt : prior || change.retireSlot ? row.at : undefined
                   row.history = {
                       revisedAt: entry.revisedAt,
                       first: entry.first,
-                      support: entry.witnesses.length,
+                      support: Math.min(8, Math.max(entry.witnesses.length, entry.legacySupport ?? 0)),
                       action: same ? 'reaffirmed' : prior || change.retireSlot ? 'revised' : 'recorded'
                   }
                   return entry
@@ -807,6 +815,7 @@ type Entry = {
     first?: number
     revisedAt?: number
     witnesses?: [string, string][]
+    legacySupport?: number
     slot: string
     id: string
     at: number
