@@ -19,7 +19,7 @@ export type Observation = Omit<Fact, 'quote'> & {
     proofs: { id: string; until: number }[]
 }
 type Store = (...command: (string | number)[]) => Promise<any>
-type Change = { facts: Fact[]; forget?: string; retireSlot?: string }
+type Change = { facts: Fact[]; forget?: string; retireSlot?: string; retireSubject?: string }
 const maxRows = 48
 type Barrier = { at: number; tag: string }
 const canonical = (s: string) => {
@@ -131,7 +131,12 @@ export function personalEdit(text: string): Change | undefined {
         const qualified = /^([가-힣a-zA-Z]{2,24})\s+(프로젝트|취미)$/.exec(target)
         if (qualified && /잊어/.test(q)) {
             const kind = qualified[2] === '프로젝트' ? 'project' : 'interest'
-            return { facts: [], forget: target, retireSlot: slot({ subject: 'self', kind, label: qualified[2], value: qualified[1] }) }
+            return {
+                facts: [],
+                forget: target,
+                retireSubject: qualified[1],
+                retireSlot: slot({ subject: 'self', kind, label: qualified[2], value: qualified[1] })
+            }
         }
         return { facts: [], forget: target }
     }
@@ -227,6 +232,10 @@ export function consolidateFacts(old: Observation[], change: Change, source: Sou
     const retired = change.retireSlot && rows.get(change.retireSlot)
     if (change.retireSlot && retired && retired.at <= source.at) rows.delete(change.retireSlot)
     const erase = change.forget
+    if (erase && change.retireSubject) {
+        const subject = canonical(change.retireSubject)
+        for (const [key, o] of rows) if (o.at <= source.at && o.subject !== 'self' && canonical(o.subject) === subject) rows.delete(key)
+    }
     if (erase && !change.retireSlot) {
         const matches = new Set<string>()
         for (const [key, o] of rows) {
@@ -525,11 +534,23 @@ export async function updateBank(
         // Only block older in-flight jobs matching a forgotten fact. A late job for another topic is still valid.
         const markers: Barrier[] = JSON.parse(version.split('/')[2] || '[]')
         let guards = markers.filter((x) => now - x.at < 1250000)
-        const facts = change.facts.filter(
-            (o) => !guards.some((g) => g.at >= source.at && [...targets(o), slot(o)].some((t) => tag(t) === g.tag))
-        )
+        const facts = change.facts.filter((o) => {
+            const keys = [...targets(o), slot(o)]
+            if (o.subject !== 'self') keys.push('subject/' + canonical(o.subject))
+            return !guards.some((g) => g.at >= source.at && keys.some((t) => tag(t) === g.tag))
+        })
         if (change.retireSlot && change.facts.length && !facts.length) return false
-        const updated = consolidateFacts(rows, { ...change, facts }, source, now)
+        const retiredField = change.retireSlot && authenticateRecord(secret, base, ['topic', change.retireSlot])
+        const existing = t.member && change.forget ? await directory(store, secret, base) : undefined
+        // Only cascade a qualified erasure from a matching project/interest. An
+        // unrelated self-owned fact with the same value is not a dependency.
+        const retireSubject =
+            change.retireSubject &&
+            (rows.some((r) => slot(r) === change.retireSlot && r.at <= source.at) ||
+                existing?.some((e) => e.slot === retiredField && e.at <= source.at))
+                ? change.retireSubject
+                : undefined
+        const updated = consolidateFacts(rows, { ...change, facts, retireSubject }, source, now)
         if (change.forget === '*') guards = guards.filter((g) => g.at > source.at)
         else if (change.retireSlot || change.forget) {
             const tags = new Set(
@@ -537,9 +558,10 @@ export async function updateBank(
                     ? [change.retireSlot]
                     : [
                           canonical(change.forget!),
-                          ...rows.filter((r) => !updated.some((u) => slot(u) === slot(r))).map((o) => canonical(o.value))
+                          ...rows.filter((r) => r.until > now && !updated.some((u) => slot(u) === slot(r))).map((o) => canonical(o.value))
                       ]
             )
+            if (retireSubject) tags.add('subject/' + canonical(retireSubject))
             for (const t of tags) {
                 const code = tag(t)
                 const previous = guards.find((g) => g.tag === code)
@@ -578,24 +600,21 @@ export async function updateBank(
         }
         const fresh = updated.filter((row) => row.vectorId && !rows.some((prev) => prev.vectorId === row.vectorId))
         const additions = t.member ? fresh.map((row) => entryFor(secret, base, row)) : []
-        const retiredField = change.retireSlot && authenticateRecord(secret, base, ['topic', change.retireSlot])
         const fields = additions.map((e) => e.slot)
         if (retiredField) fields.push(retiredField)
-        const old = t.member ? await directory(store, secret, base, change.forget && !retiredField ? undefined : fields) : []
+        const old = existing ?? (t.member ? await directory(store, secret, base, fields) : [])
         if (!change.forget && old.some((e) => e.at >= source.at)) return false
         const erased = change.forget
         const wanted = erased && authenticateRecord(secret, base, ['erase', canonical(erased)])
-        const sameSubject = new Set(old.filter((e) => wanted && e.at <= source.at && e.tags.includes(wanted)).map((e) => e.value))
-        const dropped = old.filter(
-            (e) =>
-                e.at <= source.at &&
-                (!erased || e.slot === retiredField || erased === '*' || e.tags.includes(wanted!) || sameSubject.has(e.subject))
-        )
+        const matches = (e: Entry) => (retiredField ? e.slot === retiredField : !!wanted && e.tags.includes(wanted))
+        const sameSubject = new Set(old.filter((e) => e.at <= source.at && matches(e)).map((e) => e.value))
+        if (retireSubject) sameSubject.add(authenticateRecord(secret, base, ['erase', canonical(retireSubject)]))
+        const dropped = old.filter((e) => e.at <= source.at && (!erased || erased === '*' || matches(e) || sameSubject.has(e.subject)))
         if (dropped.length) matched = true
         const removed = new Map<string, number>()
         for (const e of dropped) removed.set(e.id, e.until)
         for (const row of rows) {
-            if (!row.vectorId || updated.some((o) => o.vectorId === row.vectorId)) continue
+            if (!row.vectorId || row.until <= now || updated.some((o) => o.vectorId === row.vectorId)) continue
             // Eviction from the 48-row working set is not a user request to forget.
             if (change.forget || slot(row) === change.retireSlot || fresh.some((o) => slot(row) === slot(o)))
                 removed.set(row.vectorId, row.until)

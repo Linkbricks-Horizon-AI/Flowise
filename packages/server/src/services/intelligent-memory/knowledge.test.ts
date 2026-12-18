@@ -231,6 +231,7 @@ it.each([false, true])('retires only a named project across a correction and tar
     let state: [string, string[]] = ['', []]
     const store = async (...args: any[]) => {
         if (args[0] === 'HMGET') return args.slice(2).map((f) => fields.get(f))
+        if (args[0] === 'HSCAN') return ['0', Array.from(fields.entries()).flat()]
         if (args[2] === 1) return state
         const data = args.slice(3 + args[2])
         state = [data[5], JSON.parse(data[4]).map((r: any) => r.data)]
@@ -255,10 +256,39 @@ it.each([false, true])('retires only a named project across a correction and tar
     expect(fields.size).toBe(2)
     await write('내 프로젝트는 오로라야', -6)
     expect(values()).not.toContain('오로라')
+    const decision = (value: string, n: number) =>
+        updateBank(
+            store,
+            'secret',
+            { ...spec, source: src(n) },
+            'raw',
+            {
+                facts: [
+                    {
+                        kind: 'decision',
+                        subject: '소나무',
+                        label: '결정',
+                        value,
+                        quote: '소나무에서 ' + value + ' 결정'
+                    }
+                ]
+            },
+            undefined,
+            (op) => changes.push(op)
+        )
+    await decision('출시', -4)
+    await write('내 취미는 소나무야', -3)
+    expect(fields.size).toBe(4)
     if (archived) state = [state[0], []]
     expect(await write('소나무 프로젝트 잊어줘요', -2)).toBe(true)
-    expect(fields.size).toBe(1)
-    expect(values()).not.toContain('소나무')
-    expect(changes.filter((op) => op.op === 'remove')).toHaveLength(2)
-    if (!archived) expect(values()).toEqual(['한울'])
+    expect(fields.size).toBe(2)
+    expect(values()).not.toContain('출시')
+    expect(changes.filter((op) => op.op === 'remove')).toHaveLength(3)
+    if (!archived) expect(values().sort()).toEqual(['소나무', '한울'].sort())
+    await decision('지연', -3)
+    expect(values()).not.toContain('지연')
+    expect(fields.size).toBe(2)
+    await decision('신규', -1)
+    expect(values()).toContain('신규')
+    expect(fields.size).toBe(3)
 })

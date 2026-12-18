@@ -81,17 +81,34 @@ export function interval(input: string, at: number): [number, number] | undefine
         const t = Date.UTC(y, +md[2] - 1, +md[3]) - kst
         return [t, t + day]
     }
-    if (/(?:지난달|지난 달|저번달|先月|上个月|上個月|last month|letzten monat|mes pasado|mois dernier)/i.test(input))
+    if (
+        /지난달|지난 달|저번달|先月|上个月|上個月|(?<![\p{L}\p{M}])(?:last month|letzten monat|mes pasado|mois dernier)(?![\p{L}\p{M}])/iu.test(
+            input
+        )
+    )
         return months(year, month - 1)
-    if (/이번 달|이번달|今月|这个月|這個月|this month|diesen monat|este mes|ce mois/i.test(input)) return months(year, month)
+    if (/이번 달|이번달|今月|这个月|這個月|(?<![\p{L}\p{M}])(?:this month|diesen monat|este mes|ce mois)(?![\p{L}\p{M}])/iu.test(input))
+        return months(year, month)
     if (/다음 달|다음달|next month/i.test(input)) return months(year, month + 1)
-    if (/지난\s*주|저번\s*주|先週|上周|上週|last week|letzte woche|semana pasada|semaine dernière/i.test(input))
+    if (
+        /지난\s*주|저번\s*주|先週|上周|上週|(?<![\p{L}\p{M}])(?:last week|letzte woche|semana pasada|semaine dernière)(?![\p{L}\p{M}])/iu.test(
+            input
+        )
+    )
         return dateRange(-7 - ((date.getUTCDay() + 6) % 7), 7)
-    if (/이번\s*주|今週|本周|這週|this week|diese woche|esta semana|cette semaine/i.test(input))
+    if (/이번\s*주|今週|本周|這週|(?<![\p{L}\p{M}])(?:this week|diese woche|esta semana|cette semaine)(?![\p{L}\p{M}])/iu.test(input))
         return dateRange(-((date.getUTCDay() + 6) % 7), 7)
-    if (/어제|昨日|昨天|yesterday|gestern|\bhier\b|\bayer\b|\bieri\b|ontem|вчера|أمس/i.test(input)) return dateRange(-1)
-    if (/오늘|今日|今天|today|heute|aujourd[’']hui|\bhoy\b|oggi|hoje|сегодня|اليوم/i.test(input)) return dateRange(0)
-    if (/내일|明日|明天|tomorrow|demain|domani|amanhã|завтра|غدًا/i.test(input)) return dateRange(1)
+    // German 'hier' means here. Require a French cue in longer utterances.
+    if (
+        /^hier$/i.test(input.trim()) ||
+        (/\bhier\b/i.test(input) && /\b(?:je|nous|mon|ma|mes|quel|quelle|quoi|que|qu['’]|j['’]|soir|matin|passé|fait|ai)\b/iu.test(input))
+    )
+        return dateRange(-1)
+    if (/어제|昨日|昨天|(?<![\p{L}\p{M}])(?:yesterday|gestern|ayer|ieri|ontem|вчера|أمس)(?![\p{L}\p{M}])/iu.test(input))
+        return dateRange(-1)
+    if (/오늘|今日|今天|(?<![\p{L}\p{M}])(?:today|heute|aujourd[’']hui|hoy|oggi|hoje|сегодня|اليوم)(?![\p{L}\p{M}])/iu.test(input))
+        return dateRange(0)
+    if (/내일|明日|明天|(?<![\p{L}\p{M}])(?:tomorrow|demain|domani|amanhã|завтра|غدًا)(?![\p{L}\p{M}])/iu.test(input)) return dateRange(1)
     if (/작년|지난해|last year/i.test(input)) return months(year - 1, 0, 12)
     if (/최근|recently/i.test(input)) return dateRange(-29, 30)
     const y = /(20\d\d)\s*년/.exec(input)

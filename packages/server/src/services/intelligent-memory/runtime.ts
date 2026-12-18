@@ -146,6 +146,7 @@ export function memoryRunOptions(
             const base = bankKey(scope, c.revision)
             let hint: string | undefined
             let validBefore = 0
+            let refreshRecent: ((now: number) => void) | undefined
             if (c.stage4) {
                 runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
                 const edit = personalEdit(question)
@@ -162,7 +163,12 @@ export function memoryRunOptions(
                         ? '[The verified user has requested erasure from private conversation memory. This request is processed separately after the reply. Acknowledge the request only, without claiming completion, requesting a second confirmation, mentioning another memory system or suggesting commands. Reply in the user’s current language. No tag is required.]'
                         : '[Private memory is enabled. A separate service checks user statements after the answer. Acknowledge naturally in the user’s current language. Never request a special tag or claim storage or deletion has already succeeded.]'
                 }
-                runtime.personal = () => runtime.notice || (Date.now() < validBefore ? hint : undefined)
+                runtime.personal = () => {
+                    if (runtime.notice) return runtime.notice
+                    const now = Date.now()
+                    if (now >= validBefore) refreshRecent?.(now)
+                    return now < validBefore ? hint : undefined
+                }
             }
             const script = c.stage4 && c.stage3 ? READ_BOTH : c.stage4 ? READ_ADAPTIVE : READ_STYLE
             const keys = ['im:v1:pref:' + scope]
@@ -174,16 +180,24 @@ export function memoryRunOptions(
                     lookupReady = true
                     if (c.stage4 && Array.isArray(value)) {
                         adaptive = value[1]
-                        const facts = openFacts(value[2], secret, base)
                         const now = Date.now()
-                        // Keep recent facts and the original CPU budget. Match older items separately on a miss.
+                        const facts = openFacts(value[2], secret, base).filter((row) => row.until > now)
                         // Both tiers were read in the same Redis snapshot. Rank once so a recent
                         // match cannot hide a complementary fact from an earlier conversation.
                         const preview = runtime.notice ? [] : openPreview(secret, base, value[4], now, facts, limit)
-                        const available = [...facts, ...preview].filter((row) => row.until > now)
+                        const available = [...facts, ...preview]
                         if (available.length && !runtime.notice) {
                             hint = recallFacts(available, question, now)
                             validBefore = Math.min(...available.map((row) => row.until))
+                            // A queue or tool delay can outlive the five-second preview. Drop it
+                            // and re-rank the still valid local facts once without another read.
+                            if (hint && facts.length && preview.length)
+                                refreshRecent = (at) => {
+                                    refreshRecent = undefined
+                                    const live = facts.filter((row) => row.until > at)
+                                    hint = live.length ? recallFacts(live, question, at) : undefined
+                                    validBefore = live.length ? Math.min(...live.map((row) => row.until)) : 0
+                                }
                         }
                         if (!hint && !runtime.notice && Number(value[3]) > facts.length + preview.length && flow.id) {
                             const started = performance.now()
