@@ -13,6 +13,7 @@ import {
     revisionMember
 } from './knowledge'
 import { Queue } from 'bullmq'
+import { observationTask, queueObservation } from './observations'
 import { createHmac, randomUUID } from 'crypto'
 import type { Request, Response } from 'express'
 import { readIntelligentMemory } from 'flowise-components'
@@ -614,6 +615,15 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
             if (!active || (action === 'commit' && typeof data.receipt !== 'string')) return res.json(skip)
             return res.set('Cache-Control', 'no-store').json(await purgeTask(active, key, action === 'commit' ? data.receipt : undefined))
         }
+        if ((action === 'claim' || action === 'commit') && data?.op === 'observe') {
+            const run = async (manager: EntityManager, lock: boolean) => {
+                const p = await current(manager, lock)
+                return p ? observationTask(p, data, lock) : skip
+            }
+            const review = action === 'commit' ? await db.transaction((manager) => run(manager, true)) : await run(db.manager, false)
+            logger.info('[AdaptiveMemory] observation_' + action + ' ' + review.status)
+            return res.set('Cache-Control', 'no-store').json(review)
+        }
         if (action !== 'complete' && data?.op === 'index') {
             if (!matches(data.signature, vectorSignature(key, data)) || (action === 'commit' && !Array.isArray(data.neighbors)))
                 return res.sendStatus(401)
@@ -622,6 +632,11 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
                 return p ? vectorTask(p.store, p.secret, p.revision, data, lock ? data.neighbors : undefined, p.quickRecallLimit) : skip
             }
             result = action === 'commit' ? await db.transaction((manager) => sync(manager, true)) : await sync(db.manager, false)
+            if (action === 'commit' && result.status === 'committed') {
+                void queueObservation(queue, secret, key, data.scope, data.revision).catch(() =>
+                    logger.warn('[AdaptiveMemory] observation queue unavailable')
+                )
+            }
             logger.info('[AdaptiveMemory] index_' + action + ' ' + result.status)
             return res.set('Cache-Control', 'no-store').json(result)
         } else if (action === 'commit') {
@@ -667,7 +682,16 @@ export async function memoryBroker(db: DataSource, req: Request, res: Response) 
             }
         }
         // Dispatch only after the database transaction has completed. Never hold a chat stream open.
-        if (changes.length) void dispatchVectors(queue, key, changes).catch(() => logger.warn('[AdaptiveMemory] index enqueue failed'))
+        if (changes.length) {
+            void dispatchVectors(queue, key, changes).catch(() => logger.warn('[AdaptiveMemory] index enqueue failed'))
+            // Deletions invalidate pages atomically. Recompute the remaining bank even without a new index job.
+            if (changes.every((op) => op.op === 'remove')) {
+                const { scope, revision } = changes[0]
+                void queueObservation(queue, secret, key, scope, revision).catch(() =>
+                    logger.warn('[AdaptiveMemory] observation queue unavailable')
+                )
+            }
+        }
         logger.info('[AdaptiveMemory] ' + action + ' ' + result.status)
         return res.set('Cache-Control', 'no-store').json(result)
     } catch {

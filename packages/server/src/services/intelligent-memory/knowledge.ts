@@ -1,13 +1,17 @@
 import { createDecipheriv, createHmac, randomBytes } from 'crypto'
+import { expandEvidence, reflectionIntent } from './reflection'
+import type { KnowledgeView } from './models'
 import { hybridRank, indexObservation, reflect, terms } from './hybrid'
 import type { Source } from './adaptive'
-import { directProfile, directTopic, explicitFriend, nativeForget } from './nativeMemory'
+import { directTopic, explicitFriend, nativeForget } from './nativeMemory'
 import { Fact, grounded, safeField, safeStatement, blocksPersonalRecall } from './factPolicy'
 
 type Kind = Fact['kind']
 export type Observation = Omit<Fact, 'quote'> & {
     modelRank?: number
     supportAtIndex?: number
+    // Agent experiences are verifiable operations on the bank, not assertions by the user.
+    history?: { revisedAt?: number; first: number; support: number; action: 'recorded' | 'reaffirmed' | 'revised' }
     group?: string
     vector?: string
     time?: [number, number]
@@ -295,7 +299,7 @@ export function consolidateFacts(old: Observation[], change: Change, source: Sou
         .slice(0, maxRows)
     const order = new Map<string, number>()
     const ranks = new Map<Observation, number>()
-    const weight = (o: Observation) => Math.min(5, o.proofs.filter((p) => p.until > now).length)
+    const weight = (o: Observation) => Math.min(5, o.history?.support ?? o.proofs.filter((p) => p.until > now).length)
     for (const item of [...kept].sort((a, b) => weight(b) - weight(a) || b.at - a.at)) {
         const group = item.group || 'other'
         const rank = order.get(group) || 0
@@ -305,7 +309,7 @@ export function consolidateFacts(old: Observation[], change: Change, source: Sou
     return kept.map((o) => ({ ...o, modelRank: ranks.get(o) }))
 }
 
-export function recallFacts(rows: Observation[], question: string, now: number): string | undefined {
+export function recallFacts(rows: Observation[], question: string, now: number, view?: KnowledgeView): string | undefined {
     if (
         !rows.length ||
         !question ||
@@ -317,12 +321,12 @@ export function recallFacts(rows: Observation[], question: string, now: number):
         blocksPersonalRecall(question)
     )
         return
-    const topic = directTopic(question)
+    const goal = reflectionIntent(question)
+    const topic = goal ? undefined : directTopic(question)
     const q = norm(question)
     if (!q) return
     const overview =
-        directProfile(question) ||
-        /내 업무 특성|내 성향|내 업무 스타일|나에 대해|나에 관해|나를 소개|내 프로필|내 정보|about me|my profile/i.test(question)
+        !!goal || /내 업무 특성|내 성향|내 업무 스타일|나에 대해|나에 관해|나를 소개|내 프로필|내 정보|about me|my profile/i.test(question)
     const asksPersonal =
         !!topic ||
         overview ||
@@ -359,7 +363,8 @@ export function recallFacts(rows: Observation[], question: string, now: number):
         if (!x.score && linked.has(norm(x.r.subject)) && related[x.r.kind].test(question)) x.score = 9
     }
     if (!ranked.length) return
-    return reflect(hybridRank(ranked, question, now, asksPersonal), question, now, names, overview)
+    const candidates = goal ? expandEvidence(ranked, goal, view).ranked : ranked
+    return reflect(hybridRank(candidates, question, now, asksPersonal), question, now, names, overview, goal ? view : undefined)
 }
 export const bankKey = (scope: string, revision: number) => 'im:v4:knowledge:' + scope + ':' + revision
 const keyFor = (secret: string, key: string) =>
@@ -460,6 +465,11 @@ if #KEYS==6 then
  redis.call('DEL',KEYS[4],KEYS[5])
 end
 local rows=cjson.decode(ARGV[5])
+-- Pages contain only evidence references. A successful change invalidates the whole prior generation.
+if #cjson.decode(ARGV[17])>0 or #cjson.decode(ARGV[18])>0 or #KEYS==6 then
+ redis.call('HDEL',base..':preview','model:v1')
+ redis.call('DEL',base..':review')
+end
 local keep={}
 for _,row in ipairs(rows) do keep[row.id]=true end
 -- Deletions and a durable retry receipt are committed in the same script.
@@ -589,6 +599,33 @@ export async function updateBank(
                     .update(JSON.stringify(['index-v1', base, slot(o), o.at, o.proofs]))
                     .digest('hex')
         }
+        const fresh = updated.filter((row) => row.vectorId && !rows.some((prev) => prev.vectorId === row.vectorId))
+        const fields = fresh.map((row) => topic(secret, base, row))
+        if (retiredField) fields.push(retiredField)
+        const old = existing ?? (t.member ? await directory(store, secret, base, fields) : [])
+        if (!change.forget && old.some((e) => e.at >= source.at)) return false
+        // Reuse the existing directory read. A cold mention must not reset the evidence history.
+        const additions = t.member
+            ? fresh.map((row) => {
+                  const entry = entryFor(secret, base, row)
+                  const prior = old.find((e) => e.slot === entry.slot)
+                  const same = prior?.value === entry.value
+                  const evidence = same ? prior?.witnesses ?? [] : []
+                  const room = authenticateRecord(secret, base, ['independent-room', entry.slot, source.session])
+                  const witness = authenticateRecord(secret, base, ['independent-text', entry.slot, source.fingerprint])
+                  if (!evidence.some(([s, f]) => s === room || f === witness)) evidence.push([room, witness])
+                  entry.witnesses = evidence.slice(-8)
+                  entry.first = same ? prior?.first ?? prior?.at ?? row.at : row.at
+                  entry.revisedAt = same ? prior?.revisedAt : prior || change.retireSlot ? row.at : undefined
+                  row.history = {
+                      revisedAt: entry.revisedAt,
+                      first: entry.first,
+                      support: entry.witnesses.length,
+                      action: same ? 'reaffirmed' : prior || change.retireSlot ? 'revised' : 'recorded'
+                  }
+                  return entry
+              })
+            : []
         const data = updated.map((row) => ({
             id: createHmac('sha256', secret)
                 .update(JSON.stringify([base, slot(row)]))
@@ -603,12 +640,6 @@ export async function updateBank(
             for (const type of ['data', 'view', 'lock']) keys.push('im:v4:' + type + ':' + t.scope + ':' + t.revision)
             keys.push('im:v1:pref:' + t.scope)
         }
-        const fresh = updated.filter((row) => row.vectorId && !rows.some((prev) => prev.vectorId === row.vectorId))
-        const additions = t.member ? fresh.map((row) => entryFor(secret, base, row)) : []
-        const fields = additions.map((e) => e.slot)
-        if (retiredField) fields.push(retiredField)
-        const old = existing ?? (t.member ? await directory(store, secret, base, fields) : [])
-        if (!change.forget && old.some((e) => e.at >= source.at)) return false
         const erased = change.forget
         const wanted = erased && authenticateRecord(secret, base, ['erase', canonical(erased)])
         const matches = (e: Entry) => (retiredField ? e.slot === retiredField : !!wanted && e.tags.includes(wanted))
@@ -772,7 +803,18 @@ export function revisionMember(secret: string, registry: string, scope: string, 
 
 // The directory retains only keyed identifiers needed to reject old versions and erase archived records.
 // The original utterance and the hot observations still expire independently.
-type Entry = { slot: string; id: string; at: number; until: number; tags: string[]; subject: string; value: string }
+type Entry = {
+    first?: number
+    revisedAt?: number
+    witnesses?: [string, string][]
+    slot: string
+    id: string
+    at: number
+    until: number
+    tags: string[]
+    subject: string
+    value: string
+}
 const digestPattern = /^[a-f0-9]{64}$/
 const topic = (secret: string, base: string, o: Observation) => authenticateRecord(secret, base, ['topic', slot(o)])
 function entryFor(secret: string, base: string, row: Observation): Entry {
@@ -882,7 +924,7 @@ export async function drainRetired(store: Store, secret: string, outbox: string)
     for _,id in ipairs(redis.call('ZRANGE',base,0,47)) do
         if #id==64 and string.match(id,'^%x+$') then redis.call('DEL',base..':'..id) end
     end
-    redis.call('DEL',base,base..':version',base..':recency',base..':preview',KEYS[5],KEYS[6],KEYS[7],KEYS[8])
+    redis.call('DEL',base,base..':version',base..':review',base..':recency',base..':preview',KEYS[5],KEYS[6],KEYS[7],KEYS[8])
     if redis.call('HLEN',base..':directory')==0 then redis.call('ZREM',KEYS[2],ARGV[2]) end
     if redis.call('ZCARD',KEYS[2])==0 then redis.call('ZREM',KEYS[1],ARGV[1]) end
     return 1`,
@@ -904,8 +946,23 @@ export async function drainRetired(store: Store, secret: string, outbox: string)
 function archiveFact(secret: string, base: string, row: Observation) {
     const { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank } = row
     // Retain the number of independent statements at consolidation, never their ids or contents.
-    const supportAtIndex = row.supportAtIndex ?? (row.proofs.length || undefined)
-    const fact = { kind, subject, label, value, at, aliases, cause, when, time, vectorId, group, modelRank, supportAtIndex }
+    const supportAtIndex = row.history?.support ?? row.supportAtIndex ?? (row.proofs.length || undefined)
+    const fact = {
+        kind,
+        subject,
+        label,
+        value,
+        at,
+        aliases,
+        cause,
+        when,
+        time,
+        vectorId,
+        group,
+        modelRank,
+        supportAtIndex,
+        history: row.history
+    }
     return JSON.stringify([fact, authenticateRecord(secret, base + ':archive', fact)])
 }
 function unpackArchive(secret: string, base: string, items: unknown[], now: number): Observation[] {
@@ -950,8 +1007,23 @@ export function cacheRows(secret: string, base: string, rows: Observation[]) {
     return rows.slice(0, 12).map((row) => [topic(secret, base, row), row.vectorId, archiveFact(secret, base, row)])
 }
 
-export async function resolveArchive(store: Store, secret: string, base: string, items: unknown[], now: number): Promise<Observation[]> {
-    const candidates = unpackArchive(secret, base, items.slice(0, 12), now)
+export async function resolveArchive(
+    store: Store,
+    secret: string,
+    base: string,
+    items: unknown[],
+    now: number,
+    prior: Observation[] = []
+): Promise<Observation[]> {
+    // Revalidate the complete evidence set after each remote round trip, including the seeds.
+    const candidates = Array.from(
+        new Map(
+            [
+                ...unpackArchive(secret, base, items.slice(0, 12), now),
+                ...prior.filter((r) => r.vectorId && r.until > now && r.at <= now)
+            ].map((r) => [r.vectorId, r])
+        ).values()
+    ).slice(0, 128)
     const entries = await directory(
         store,
         secret,

@@ -78,3 +78,53 @@ it('revalidates provenance, repetition, independent sessions and exact cutoff wh
     expect(read()).toBeUndefined()
     expect(mergeEvidence([change], [], source(3), source(0).expiresAt).view).toEqual([])
 })
+
+it('binds each background page decision to the live owner, membership, generation, lease and approved ordinals', async () => {
+    const { observationTask, observationTicket } = await import('./observations')
+    const { bankKey, authenticateRecord, consolidateFacts, personalEdit } = await import('./knowledge')
+    const { readModel } = await import('./models')
+    const base = bankKey(scope, 1)
+    const now = Date.now()
+    const rows = ['내 프로젝트는 모래성이야', '내 직업은 개발자야'].map((q, i) => ({
+        ...consolidateFacts(
+            [],
+            personalEdit(q)!,
+            { at: now - i, expiresAt: now + 60000, session: 's', event: 'e', fingerprint: 'do-not-publish' },
+            now
+        )[0],
+        vectorId: String(i).repeat(64)
+    }))
+    const blobs = rows.map((r) => JSON.stringify([r, authenticateRecord(secret, base + ':hot', r)]))
+    let version = 'one',
+        page = ''
+    const store = jest.fn(async (...args: any[]) => {
+        if (args[2] === 1) return [version, blobs, []]
+        if (args[2] === 4) return 1
+        page = args[7]
+        return 1
+    })
+    const policy = { flow: { id: 'flow' }, revision: 1, secret, store }
+    const ticket = observationTicket(secret, 'broker', scope, 1, now)
+    for (const bad of [{ scope: '1'.repeat(64) }, { revision: 3 }, { grant: 'x'.repeat(64) }, { until: now - 1 }]) {
+        expect(await observationTask(policy, { ...ticket, ...bad }, false)).toEqual({ status: 'skip' })
+    }
+    expect(store).not.toHaveBeenCalled()
+    const claim = await observationTask(policy, ticket, false)
+    if (!('items' in claim)) throw Error('missing model source')
+    expect(claim.items).toHaveLength(2)
+    expect(JSON.stringify(claim)).not.toMatch(/do-not-publish|session|vectorId|excerpt|quote/)
+    const result = {
+        ...ticket,
+        generation: claim.generation,
+        leaseUntil: claim.leaseUntil,
+        pages: [{ topic: 'work', refs: [0, 1] }],
+        observations: [{ relation: 'shared_context', refs: [0, 1] }]
+    }
+    expect(await observationTask(policy, { ...result, pages: [{ topic: 'work', refs: [3] }] }, true)).toEqual({ status: 'skip' })
+    version = 'forgotten'
+    expect(await observationTask(policy, result, true)).toEqual({ status: 'skip' })
+    expect(page).toBe('')
+    version = 'one'
+    expect(await observationTask(policy, result, true)).toEqual({ status: 'committed' })
+    expect(readModel(secret, base, page, rows, now)?.observations).toHaveLength(1)
+})

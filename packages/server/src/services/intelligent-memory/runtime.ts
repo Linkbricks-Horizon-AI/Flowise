@@ -1,4 +1,7 @@
-import { directProfile, directTopic } from './nativeMemory'
+import { directTopic } from './nativeMemory'
+import { readModel } from './models'
+import { reflectionIntent, relevant } from './reflection'
+import type { Observation } from './knowledge'
 import { Queue } from 'bullmq'
 import { safeStatement } from './factPolicy'
 import { embedding, terms } from './hybrid'
@@ -100,12 +103,17 @@ local cap=math.max(8,math.min(128,tonumber(ARGV[2]) or 48))
 local hot=readBank(KEYS[3],cap)
 local archived=preview(KEYS[3],hot,cap)
 `
+const modelField =
+    "if ARGV[3]=='model' then local model=redis.call('HGET',KEYS[3]..':preview','model:v1') if model then return 'm'..model end end return false"
 const READ_BOTH =
     READ_RECENT +
     'local function style()\n' +
     READ_STYLE +
-    '\nend\nreturn {style() or false,redis.call("GET",KEYS[2]),hot,archived[1],archived[2]}'
-const READ_ADAPTIVE = READ_RECENT + 'return {false,redis.call("GET",KEYS[2]),hot,archived[1],archived[2]}'
+    '\nend\nreturn {style() or false,redis.call("GET",KEYS[2]),hot,archived[1],archived[2],(function() ' +
+    modelField +
+    ' end)()}'
+const READ_ADAPTIVE =
+    READ_RECENT + 'return {false,redis.call("GET",KEYS[2]),hot,archived[1],archived[2],(function() ' + modelField + ' end)()}'
 export function memoryRunOptions(
     flow: IChatFlow,
     sessionId: string,
@@ -147,10 +155,11 @@ export function memoryRunOptions(
             let hint: string | undefined
             let validBefore = 0
             let refreshRecent: ((now: number) => void) | undefined
+            const goal = c.stage4 ? reflectionIntent(question) : undefined
             if (c.stage4) {
                 runtime.adaptive = () => readAdaptive(secret, adaptiveKey, adaptive, question)
                 const edit = personalEdit(question)
-                runtime.directRecall = !!directTopic(question) || directProfile(question)
+                runtime.directRecall = !!directTopic(question) || !!goal
                 if (
                     edit ||
                     (!runtime.directRecall &&
@@ -175,7 +184,7 @@ export function memoryRunOptions(
             if (c.stage4) keys.push(adaptiveKey, base)
             const limit = c.quickRecallLimit ?? 48
             void memory.redisClient
-                .eval(script, keys, c.stage4 ? [sessionId, String(limit)] : [sessionId])
+                .eval(script, keys, c.stage4 ? [sessionId, String(limit), ...(goal ? ['model'] : [])] : [sessionId])
                 .then((value: any) => {
                     lookupReady = true
                     if (c.stage4 && Array.isArray(value)) {
@@ -186,8 +195,14 @@ export function memoryRunOptions(
                         // match cannot hide a complementary fact from an earlier conversation.
                         const preview = runtime.notice ? [] : openPreview(secret, base, value[4], now, facts, limit)
                         const available = [...facts, ...preview]
+                        const rawModel = goal && typeof value[5] === 'string' && value[5].startsWith('m') ? value[5].slice(1) : undefined
                         if (available.length && !runtime.notice) {
-                            hint = recallFacts(available, question, now)
+                            hint = recallFacts(
+                                available,
+                                question,
+                                now,
+                                rawModel ? readModel(secret, base, rawModel, available, now) : undefined
+                            )
                             validBefore = Math.min(...available.map((row) => row.until))
                             // A queue or tool delay can outlive the five-second preview. Drop it
                             // and re-rank the still valid local facts once without another read.
@@ -199,23 +214,59 @@ export function memoryRunOptions(
                                     validBefore = live.length ? Math.min(...live.map((row) => row.until)) : 0
                                 }
                         }
-                        if (!hint && !runtime.notice && Number(value[3]) > facts.length + preview.length && flow.id) {
+                        if (
+                            (!hint || (goal && available.length < limit)) &&
+                            !runtime.notice &&
+                            Number(value[3]) > available.length &&
+                            flow.id
+                        ) {
                             const started = performance.now()
-                            const ready = searchArchive(memory.redisClient, secret, flow.id, scope, c.revision, base, question, limit)
-                                .then((result) => {
+                            const hadAnswer = !!hint
+                            let wake: (() => void) | undefined
+                            const first =
+                                runtime.directRecall && !hadAnswer
+                                    ? new Promise<void>((resolve) => {
+                                          wake = resolve
+                                      })
+                                    : undefined
+                            const ready = searchArchive(
+                                memory.redisClient,
+                                secret,
+                                flow.id,
+                                scope,
+                                c.revision,
+                                base,
+                                question,
+                                limit,
+                                goal ? available : [],
+                                Number(value[3]),
+                                rawModel,
+                                (result, rows) => {
+                                    const at = Date.now()
                                     if (result) {
                                         hint = result
-                                        validBefore = Date.now() + 3000
+                                        wake?.()
+                                        validBefore = Math.min(at + 3000, ...rows.map((r) => r.until))
+                                        refreshRecent = (time) => {
+                                            refreshRecent = undefined
+                                            const recent = rows.filter((r) => r.proofs.length && r.until > time)
+                                            hint = recent.length ? recallFacts(recent, question, time) : undefined
+                                            validBefore = recent.length ? Math.min(...recent.map((r) => r.until)) : 0
+                                        }
+                                    } else if (goal) {
+                                        hint = undefined
+                                        validBefore = 0
+                                        refreshRecent = undefined
                                     }
-                                })
-                                .catch(() => {
-                                    lookupFailed = true
-                                })
+                                }
+                            ).catch(() => {
+                                lookupFailed = true
+                            })
                             // Expose only the in-flight work, never a fact, to the post-selection fallback.
                             // No ordinary question, empty directory, hot hit or edit waits on this path.
-                            if (runtime.directRecall) {
-                                runtime.archiveLookup = { ready, deadline: started + 950 }
-                                void ready.then(() => {
+                            if (runtime.directRecall && !hadAnswer) {
+                                runtime.archiveLookup = { ready: first ? Promise.race([first, ready]) : ready, deadline: started + 950 }
+                                void runtime.archiveLookup.ready.then(() => {
                                     delete runtime.archiveLookup
                                 })
                             }
@@ -251,15 +302,20 @@ async function searchArchive(
     revision: number,
     base: string,
     question: string,
-    limit: number
+    limit: number,
+    seeds: Observation[],
+    total: number,
+    rawModel: string | undefined,
+    publish: (hint: string | undefined, rows: Observation[]) => void
 ) {
+    const goal = reflectionIntent(question)
     const topic = directTopic(question)
     if (
         searching >= 24 ||
         !process.env.REDIS_URL ||
         !safeStatement(question.replace(/[?？؟¿]/g, ' ')) ||
         (!topic &&
-            !directProfile(question) &&
+            !goal &&
             !/(?:내|나의|저의|제 |우리|친구|절친|기억|평소|성향|좋아|취미|업무|담당|직업|프로젝트|\b(?:my|me|our)\b)/i.test(question))
     )
         return
@@ -267,12 +323,8 @@ async function searchArchive(
     try {
         const prefix = 'vora-memory-production'
         const until = Date.now() + 2400
-        const nonce = randomBytes(32).toString('hex')
-        const vector = embedding(question).toString('base64')
-        const sparseVector = sparseTerms(secret, base, topic ? [topic, ...terms(question)] : terms(question))
-        if (!sparseVector.indices.length) return
         const key = mac(secret, ['worker-v4', flowId])
-        const signature = mac(key, ['recall-v1', prefix, scope, revision, until, nonce, vector, sparseVector.indices, sparseVector.values])
+        const explorationDeadline = Date.now() + 950
         if (!archiveQueue) {
             const url = new URL(process.env.REDIS_URL)
             if (!['redis:', 'rediss:'].includes(url.protocol)) return
@@ -291,32 +343,74 @@ async function searchArchive(
             })
             archiveQueue.on('error', () => undefined)
         }
-        await archiveQueue.add(
-            'recall-v1',
-            { signature, scope, revision, until, nonce, vector, sparseVector },
-            {
-                jobId: signature,
-                attempts: 1,
-                removeOnComplete: true,
-                removeOnFail: true
+        const backend = archiveQueue
+        const round = async (query: string, focus: string[], deadline: number) => {
+            const nonce = randomBytes(32).toString('hex')
+            const vector = embedding(query).toString('base64')
+            const sparseVector = sparseTerms(secret, base, [...focus, ...terms(query)].slice(0, 37))
+            if (!sparseVector.indices.length) return
+            const signature = mac(key, [
+                'recall-v1',
+                prefix,
+                scope,
+                revision,
+                until,
+                nonce,
+                vector,
+                sparseVector.indices,
+                sparseVector.values
+            ])
+            await backend.add(
+                'recall-v1',
+                { signature, scope, revision, until, nonce, vector, sparseVector },
+                {
+                    jobId: signature,
+                    attempts: 1,
+                    removeOnComplete: true,
+                    removeOnFail: true
+                }
+            )
+            const queue = await backend.client
+            // Only direct recall polls more closely around the first remote round trip.
+            const delays = topic ? [160, 160, 150, 130, 100, 80, 100, 380, 540] : [180, 120, 180, 280, 460, 600]
+            for (const delay of delays) {
+                const remaining = deadline - Date.now()
+                if (remaining <= 0) return
+                await new Promise((done) => setTimeout(done, Math.min(delay, remaining)))
+                if (Date.now() >= deadline) return
+                const payload = await queue.get(prefix + ':recall:' + signature)
+                if (!payload) continue
+                if (payload.length > 34000) return
+                const results = JSON.parse(payload)
+                if (!Array.isArray(results) || !results.length) return
+                return results as unknown[]
             }
-        )
-        const queue = await archiveQueue.client
-        // Only direct recall polls more closely around the first remote round trip.
-        const delays = topic ? [160, 160, 150, 130, 100, 80, 100, 380, 540] : [180, 120, 180, 280, 460, 600]
-        for (const delay of delays) {
-            await new Promise((done) => setTimeout(done, delay))
-            if (Date.now() >= until) return
-            const payload = await queue.get(prefix + ':recall:' + signature)
-            if (!payload) continue
-            if (payload.length > 34000) return
-            const results = JSON.parse(payload)
-            if (!Array.isArray(results) || !results.length) return
+            return
+        }
+        // All probes share the original deadline. A hit is immediately usable;
+        // a second query never blocks a prompt already holding enough evidence.
+        const focuses: Record<string, string[]> = {
+            decisions: ['decision', 'project'],
+            work: ['project', 'occupation', 'responsibility'],
+            plans: ['goal', 'routine'],
+            preferences: ['interest', 'preference'],
+            people: ['relationship', 'bestFriend'],
+            experiences: ['event', 'decision']
+        }
+        let focus = topic ? [topic] : goal ? focuses[goal] || [] : []
+        let query = question
+        let prior = seeds
+        for (let i = 0; i < (goal ? 2 : 1); i++) {
+            const results = await round(query, focus, i ? explorationDeadline : until)
+            if (!results) return
             const store = async (_command: string | number, k: string | number, ...fields: (string | number)[]) =>
                 client.eval("return redis.call('HMGET',KEYS[1],unpack(ARGV))", [k], fields)
-            const rows = await resolveArchive(store, secret, base, results, Date.now())
-            if (rows.length && Date.now() < until) {
-                const result = recallFacts(rows, question, Date.now())
+            const rows = await resolveArchive(store, secret, base, results, Date.now(), prior)
+            const now = Date.now()
+            if (now >= until) return
+            const result = recallFacts(rows, question, now, rawModel ? readModel(secret, base, rawModel, rows, now) : undefined)
+            publish(result, rows)
+            if (rows.length) {
                 if (result)
                     void client
                         .eval(
@@ -328,9 +422,21 @@ async function searchArchive(
                             [JSON.stringify(cacheRows(secret, base, rows)), Date.now(), limit]
                         )
                         .catch(() => undefined)
-                return result
             }
-            return
+            if (!goal || i || rows.length >= total || rows.length >= limit || Date.now() + 180 >= explorationDeadline) return
+            // Expand only via validated references. No raw query or identity goes into BullMQ.
+            const page = readModel(secret, base, rawModel, rows, now)
+            const anchor =
+                page?.pages.find((p) => p.topic === (goal === 'decisions' ? 'work' : goal))?.rows[0] ||
+                rows.find(
+                    (r) => r.subject === 'self' && relevant(goal, r) && ['project', 'goal', 'organization', 'interest'].includes(r.kind)
+                )
+            if (!anchor) return
+            const missing = (focuses[goal] || []).filter((k) => !rows.some((r) => r.kind === k))
+            if (!missing.length && rows.some((r) => r.cause)) return
+            query = [anchor.value, ...(anchor.aliases || [])].join(' ')
+            focus = missing.length ? missing : [anchor.kind]
+            prior = rows
         }
     } finally {
         searching--

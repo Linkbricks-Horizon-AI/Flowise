@@ -407,3 +407,94 @@ it('keeps Korean two-character nouns and stable interests when an unrelated date
     for (const q of ['Was ist hier passiert?', 'Was macht die AI hier?', 'este mesmo', 'أمسية', 'player', 'questo soggiorno'])
         expect(interval(q, at)).toBeUndefined()
 })
+
+it('uses a grounded second search within one original deadline and serves the first verified evidence without waiting for it', async () => {
+    const previous = process.env.REDIS_URL
+    process.env.REDIS_URL = 'redis://fixture.invalid:6379'
+    try {
+        const scope = 'f'.repeat(64)
+        const base = bankKey(scope, 1)
+        const at = Date.now()
+        const source = { at: at - 5000, expiresAt: at + 50000, event: 'x', session: 's', fingerprint: 'fp' }
+        const rows = consolidateFacts(
+            [],
+            {
+                facts: [
+                    ...personalEdit('내 프로젝트는 모래성이야')!.facts,
+                    {
+                        kind: 'decision',
+                        label: '결정',
+                        value: '출시',
+                        subject: '모래성',
+                        quote: '모래성 예산 때문에 출시 결정',
+                        cause: '예산'
+                    }
+                ]
+            },
+            source,
+            at
+        )
+        const [first, second] = cacheRows(
+            key,
+            base,
+            rows.map((r, i) => ({ ...r, vectorId: String(i).repeat(64) }))
+        )
+        const entries = new Map(
+            [first, second].map(([slot, id]) => {
+                const entry = { slot, id }
+                return [slot, JSON.stringify([entry, authenticateRecord(key, base + ':directory', entry)])]
+            })
+        )
+        const add = jest.fn(async () => undefined)
+        let finish!: () => void
+        const finishing = new Promise<void>((resolve) => {
+            finish = resolve
+        })
+        const client = {
+            get: jest
+                .fn()
+                .mockResolvedValueOnce(JSON.stringify([first[2]]))
+                .mockImplementationOnce(async () => {
+                    await finishing
+                    return JSON.stringify([second[2]])
+                })
+        }
+        const redisClient = {
+            eval: jest.fn(async (lua: string, _keys: string[], args: string[]) => {
+                if (lua.includes('HMGET')) return args.map((k) => entries.get(k))
+                if (lua.includes('local function cache')) return 1
+                return [null, null, [], 2, []]
+            })
+        }
+        let execute!: typeof memoryRunOptions
+        jest.isolateModules(() => {
+            const q = require('bullmq').Queue as jest.Mock
+            q.mockImplementation(() => ({ on: jest.fn(), add, client }))
+            execute = require('./runtime').memoryRunOptions
+        })
+        const rt = execute(
+            flow({ stage4: true }),
+            session,
+            'What did I decide and why?',
+            { upstashBaseURL: url, redisClient },
+            scope,
+            undefined
+        ).intelligentMemory!
+        await Promise.resolve()
+        const waiting = rt.archiveLookup!
+        expect(waiting).toBeDefined()
+        await waiting.ready
+        expect(rt.personal?.()).toContain('모래성')
+        expect(rt.personal?.()).not.toContain('예산')
+        expect(add).toHaveBeenCalledTimes(2)
+        expect(JSON.stringify(add.mock.calls)).not.toMatch(/모래성|예산|출시|What did I decide/)
+        finish()
+        for (let n = 0; n < 50 && !rt.personal?.()?.includes('예산'); n++) await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(rt.personal?.()).toContain('예산')
+        expect(add).toHaveBeenCalledTimes(2)
+        expect(rt.archiveLookup).toBeUndefined()
+    } finally {
+        if (previous === undefined) delete process.env.REDIS_URL
+        else process.env.REDIS_URL = previous
+    }
+})
