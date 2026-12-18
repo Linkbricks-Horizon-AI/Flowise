@@ -101,10 +101,10 @@ export function interval(input: string, at: number): [number, number] | undefine
     // German 'hier' means here. Require a French cue in longer utterances.
     if (
         /^hier$/i.test(input.trim()) ||
-        (/\bhier\b/i.test(input) && /\b(?:je|nous|mon|ma|mes|quel|quelle|quoi|que|qu['’]|j['’]|soir|matin|passé|fait|ai)\b/iu.test(input))
+        (/\bhier\b/i.test(input) && /\b(?:je|nous|mon|ma|mes|quel|quelle|quoi|que|qu['’]|j['’]|soir|matin|passé|fait)\b/iu.test(input))
     )
         return dateRange(-1)
-    if (/어제|昨日|昨天|(?<![\p{L}\p{M}])(?:yesterday|gestern|ayer|ieri|ontem|вчера|أمس)(?![\p{L}\p{M}])/iu.test(input))
+    if (/어제|昨日|昨天|(?<![\p{L}\p{M}])(?:yesterday|gestern|ayer|ieri|ontem|вчера|أمس|بالأمس)(?![\p{L}\p{M}])/iu.test(input))
         return dateRange(-1)
     if (/오늘|今日|今天|(?<![\p{L}\p{M}])(?:today|heute|aujourd[’']hui|hoy|oggi|hoje|сегодня|اليوم)(?![\p{L}\p{M}])/iu.test(input))
         return dateRange(0)

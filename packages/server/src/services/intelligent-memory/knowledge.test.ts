@@ -244,9 +244,26 @@ it.each([false, true])('retires only a named project across a correction and tar
     const changes: VectorChange[] = []
     const write = (q: string, n: number) =>
         updateBank(store, 'secret', { ...spec, source: src(n) }, 'raw', personalEdit(q)!, undefined, (op) => changes.push(op))
+    // A later forget can arrive before any extraction for the qualified subject.
+    expect(await write('모래성 프로젝트 잊어줘요', -10)).toBe(false)
+    const delayed = ['모래성', '모래성 프로젝트'].map((subject) => ({
+        subject,
+        kind: 'decision' as const,
+        label: '결정',
+        value: '출시',
+        quote: '내 모래성 프로젝트 출시 결정'
+    }))
+    await updateBank(store, 'secret', { ...spec, source: src(-11) }, 'raw', {
+        facts: [...personalEdit('내 프로젝트는 모래성이야')!.facts, ...delayed, ...personalEdit('내 취미는 모래성이야')!.facts]
+    })
+    expect(openFacts(state[1], 'secret', base).map((r) => [r.kind, r.value])).toEqual([['interest', '모래성']])
+    expect(fields.size).toBe(1)
+    await write('모래성 취미 잊어줘', -9)
+    expect(fields.size).toBe(0)
+    changes.length = 0
     await write('내 프로젝트는 한울이야', -9)
     await write('내 프로젝트는 오로라야', -8)
-    const old = changes.at(-1)!.id
+    const old = changes[changes.length - 1].id
     expect(fields.size).toBe(2)
     if (archived) state = [state[0], []]
     await write('정정, 내 프로젝트는 오로라가 아니라 소나무야', -5)

@@ -389,7 +389,21 @@ it('keeps Korean two-character nouns and stable interests when an unrelated date
     )
     expect(recallFacts(rows, '이번 주말 내 취미로 뭐 할까?', at + 40 * 86400000)).toContain('요가')
     expect(interval('작년 12월 3일', Date.parse('2027-01-05T05:00:00+09:00'))).toEqual(interval('2026年12月3日', at))
-    for (const q of ['昨日', '昨天', 'yesterday', 'gestern', 'hier', "Qu'ai-je fait hier ?", 'ayer', 'ieri', 'ontem', 'вчера', 'أمس'])
+    for (const q of [
+        '昨日',
+        '昨天',
+        'yesterday',
+        'gestern',
+        'hier',
+        "Qu'ai-je fait hier ?",
+        'ayer',
+        'ieri',
+        'ontem',
+        'вчера',
+        'أمس',
+        'بالأمس'
+    ])
         expect(interval(q, at)).toEqual(interval('어제', at))
-    for (const q of ['Was ist hier passiert?', 'este mesmo', 'أمسية', 'player', 'questo soggiorno']) expect(interval(q, at)).toBeUndefined()
+    for (const q of ['Was ist hier passiert?', 'Was macht die AI hier?', 'este mesmo', 'أمسية', 'player', 'questo soggiorno'])
+        expect(interval(q, at)).toBeUndefined()
 })

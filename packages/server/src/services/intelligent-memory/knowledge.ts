@@ -233,8 +233,8 @@ export function consolidateFacts(old: Observation[], change: Change, source: Sou
     if (change.retireSlot && retired && retired.at <= source.at) rows.delete(change.retireSlot)
     const erase = change.forget
     if (erase && change.retireSubject) {
-        const subject = canonical(change.retireSubject)
-        for (const [key, o] of rows) if (o.at <= source.at && o.subject !== 'self' && canonical(o.subject) === subject) rows.delete(key)
+        const subjects = new Set([canonical(change.retireSubject), canonical(erase)])
+        for (const [key, o] of rows) if (o.at <= source.at && o.subject !== 'self' && subjects.has(canonical(o.subject))) rows.delete(key)
     }
     if (erase && !change.retireSlot) {
         const matches = new Set<string>()
@@ -561,7 +561,12 @@ export async function updateBank(
                           ...rows.filter((r) => r.until > now && !updated.some((u) => slot(u) === slot(r))).map((o) => canonical(o.value))
                       ]
             )
-            if (retireSubject) tags.add('subject/' + canonical(retireSubject))
+            // A delayed extraction may contain the first project row and its dependent facts.
+            // Protect both subject spellings even when the directory is still empty.
+            if (change.retireSubject && change.forget) {
+                tags.add('subject/' + canonical(change.retireSubject))
+                tags.add('subject/' + canonical(change.forget))
+            }
             for (const t of tags) {
                 const code = tag(t)
                 const previous = guards.find((g) => g.tag === code)
@@ -608,7 +613,10 @@ export async function updateBank(
         const wanted = erased && authenticateRecord(secret, base, ['erase', canonical(erased)])
         const matches = (e: Entry) => (retiredField ? e.slot === retiredField : !!wanted && e.tags.includes(wanted))
         const sameSubject = new Set(old.filter((e) => e.at <= source.at && matches(e)).map((e) => e.value))
-        if (retireSubject) sameSubject.add(authenticateRecord(secret, base, ['erase', canonical(retireSubject)]))
+        if (retireSubject && wanted) {
+            sameSubject.add(authenticateRecord(secret, base, ['erase', canonical(retireSubject)]))
+            sameSubject.add(wanted)
+        }
         const dropped = old.filter((e) => e.at <= source.at && (!erased || erased === '*' || matches(e) || sameSubject.has(e.subject)))
         if (dropped.length) matched = true
         const removed = new Map<string, number>()
