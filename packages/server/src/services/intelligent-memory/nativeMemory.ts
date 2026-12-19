@@ -112,6 +112,10 @@ const directSubjects: [Kind, RegExp][] = [
 ]
 function singleSubject(q: string): Kind | undefined {
     const compact = q.replace(/ /g, '').replace(/[?!.。]?(?:이름만말해줘|이름만알려줘|단서가없다면모름이라고해줘|간단히답해줘)$/, '')
+    // Keep this alias limited to the owner's own friend. Compact "내 가장" otherwise parses as "내가" + "장".
+    const closeFriend =
+        /^(?:나의|내|저의|제)(?:가장)?친한친구(?:의?이름)?(?:[은는]|[은는이가]?(?:누구(?:야|지|였지|인가요|예요)?|뭐(?:야|지|였지)|무엇인가요|기억나)|을?(?:알려줘|말해줘))$/u
+    if (closeFriend.test(compact)) return 'bestFriend'
     const ko =
         /^(?:나의|내가|내|저의|제가|제|우리)(?:말했던|알려준|담당하는|진행중인|담당중인|현재)?(.+?)(?:의?이름)?(?:이|가|은|는)?(?:누구|누구야|누구지|누구였지|뭐야|뭐지|뭐였지|뭐니|무엇인가요|어디야|기억나|알려줘|말해줘|어떻게돼|어떻게되지)?$/u
     const en = /^(?:whois|whatis|what's|who's|doyouremember)my(.+?)(?:'sname|name)?$/

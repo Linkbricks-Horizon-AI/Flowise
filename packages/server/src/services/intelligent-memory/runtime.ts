@@ -310,10 +310,12 @@ async function searchArchive(
 ) {
     const goal = reflectionIntent(question)
     const topic = directTopic(question)
+    // An exact friend lookup can end in 알려줘. Check only the subject here, keeping the signed query and write policy intact.
+    const check = topic === 'bestFriend' ? question.replace(/알려\s*줘\s*[?？!.。]?\s*$/u, '') : question
     if (
         searching >= 24 ||
         !process.env.REDIS_URL ||
-        !safeStatement(question.replace(/[?？؟¿]/g, ' ')) ||
+        !safeStatement(check.replace(/[?？؟¿]/g, ' ')) ||
         (!topic &&
             !goal &&
             !/(?:내|나의|저의|제 |우리|친구|절친|기억|평소|성향|좋아|취미|업무|담당|직업|프로젝트|\b(?:my|me|our)\b)/i.test(question))

@@ -291,6 +291,8 @@ it('offers just the existing in-flight archive search for a signed direct miss a
         expect((await lookup(direct, 0)).archiveLookup).toBeUndefined()
         expect((await lookup('Explain tides briefly')).archiveLookup).toBeUndefined()
         expect((await lookup('请忘记我所有的记忆。')).archiveLookup).toBeUndefined()
+        expect((await lookup('내 친한 친구 이름 알려주고 연락해 줘')).archiveLookup).toBeUndefined()
+        expect((await lookup('그의 친한 친구 이름 알려줘')).archiveLookup).toBeUndefined()
         expect(add).not.toHaveBeenCalled()
         const rt = await lookup(direct)
         const inFlight = rt.archiveLookup!
@@ -300,8 +302,15 @@ it('offers just the existing in-flight archive search for a signed direct miss a
         expect(rt.personal?.()).toBeUndefined()
         expect(add).toHaveBeenCalledTimes(1)
         expect(JSON.stringify(add.mock.calls)).not.toContain(direct)
+        const friend = '내 친한 친구 이름 알려줘'
+        const other = await lookup(friend)
+        expect(other.question).toBe(friend)
+        expect(other.archiveLookup).toBeDefined()
+        expect(add).toHaveBeenCalledTimes(2)
+        expect(JSON.stringify(add.mock.calls)).not.toContain(friend)
         release()
-        await inFlight.ready
+        await Promise.all([inFlight.ready, other.archiveLookup!.ready])
+        expect(other.archiveLookup).toBeUndefined()
         expect(rt.archiveLookup).toBeUndefined()
         expect(rt.personal?.()).toBeUndefined()
     } finally {
