@@ -4,6 +4,8 @@
  * 날짜: 헤더·ARGV 는 `YYYY-MM-DD`, 키 조각은 `YYYYMMDD`.
  */
 export const METER_NS = 'm'
+/** 외부 호출자 스텝 id 접두어 — Flowise 만 발급한다. VORA 경로는 이 접두어를 쓸 수 없다. */
+export const EXTERNAL_STEP_PREFIX = 'ext:'
 
 const NS_PATTERN = /^m:[a-z]{2,8}$/
 
@@ -20,6 +22,8 @@ export function meterKeys(ns: string) {
         hold: (stepId: string) => `${ns}:hold:${stepId}`,
         holds: () => `${ns}:holds`,
         bufCall: () => `${ns}:buf:call`,
+        bufEnd: () => `${ns}:buf:end`,
+        bufBlock: () => `${ns}:buf:block`,
         metrics: (kstHour: string) => `${ns}:metrics:${kstHour}`
     }
 }
@@ -29,4 +33,10 @@ export function kstHourKey(at: Date): string {
     const kst = new Date(at.getTime() + 9 * 3600 * 1000)
     const pad = (n: number) => String(n).padStart(2, '0')
     return `${kst.getUTCFullYear()}${pad(kst.getUTCMonth() + 1)}${pad(kst.getUTCDate())}${pad(kst.getUTCHours())}`
+}
+
+/** 오늘 잔량 키를 찾을 때 쓰는 KST 날짜(`YYYY-MM-DD`). 장부 날짜는 VORA 가 정한다. */
+export function kstDate(at: Date): string {
+    const kst = new Date(at.getTime() + 9 * 3600 * 1000)
+    return kst.toISOString().slice(0, 10)
 }

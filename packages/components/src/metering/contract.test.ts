@@ -11,12 +11,14 @@ import {
     admitInvocation,
     callInvocation
 } from './lua'
-import { METER_NS, kstHourKey, meterKeys } from './keys'
+import { EXTERNAL_STEP_PREFIX, METER_NS, kstDate, kstHourKey, meterKeys } from './keys'
+import { END_EVENT_FIELDS, BLOCK_EVENT_FIELDS, END_STATUSES, EXTERNAL_CALLER_FEATURES, buildEndEvent } from './external'
+import { generateNonce } from './context'
 import { METER_HEADER_FIELDS, METER_HEADER_NAME, parseMeterHeader } from './header'
 
 // 이 사본은 VORA 계약(meter-contract.v1.json)의 복사본이다. 어느 쪽이든 바뀌면 FK-C01 이 깨져 양쪽 검토를 강제한다.
-// 고정값은 VORA 5144706e8(envNs 추가) 기준 canonical sha256 — 계획서 §6-1 의 옛 값(ee8f91e8…)은 envNs 추가 전 계약이다.
-const CONTRACT_CANONICAL_SHA256 = '1db888fc4f713a2fcbad940c4f99820f48e4c0c20c1d191a1807db28551a7e32'
+// 고정값은 VORA 계약에 externalEvents(끝남·막힘)가 더해진 판의 canonical sha256 이다.
+const CONTRACT_CANONICAL_SHA256 = 'bb31afc816a96c3c5595f0cf72b10f84001b6b08ee9f39dfa561b7c106d6133a'
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const canonicalize = (value: unknown): unknown =>
@@ -189,5 +191,30 @@ describe('metering contract (FK-C)', () => {
             admit: '93865d92a2ca04ff6c5500b51bf5dfb46a51745ba38da7adb29e927826347cc8',
             call: '102f6db4587bcfdf105835c9445781f9147b2234a5fcbb89b91392592266e73a'
         })
+    })
+
+    it('FK-C10: external event contract (keys, step prefix, fields, statuses, caller features)', () => {
+        const ev = contract.externalEvents
+        expect(EXTERNAL_STEP_PREFIX).toBe(ev.stepPrefix)
+        expect(meterKeys('m:stg').bufEnd()).toBe(fill(contract.keys[ev.end.list as 'bufEnd'], { ns: 'm:stg' }))
+        expect(meterKeys('m:stg').bufBlock()).toBe(fill(contract.keys[ev.block.list as 'bufBlock'], { ns: 'm:stg' }))
+        expect([...END_EVENT_FIELDS]).toEqual(ev.end.fields)
+        expect([...BLOCK_EVENT_FIELDS]).toEqual(ev.block.fields)
+        expect([...END_STATUSES]).toEqual(ev.end.statuses)
+        expect(EXTERNAL_CALLER_FEATURES).toEqual(ev.callerFeatures)
+    })
+
+    it('K-1: Flowise 가 실제로 만드는 끝남 이벤트·nonce 가 계약 샘플과 같다(hold 는 external.integration 의 K-1)', () => {
+        const { end, noncePattern } = contract.externalEvents.samples
+        const nonce = end.attempt.split('.')[1]
+        expect(buildEndEvent({ ...end, caller: 'n8n', status: 'OK' })).toEqual(end)
+        expect(Object.keys(buildEndEvent({ ...end, caller: 'n8n', status: 'OK' }))).toEqual([...END_EVENT_FIELDS])
+        expect(nonce).toMatch(new RegExp(noncePattern))
+        for (let i = 0; i < 50; i++) expect(generateNonce()).toMatch(new RegExp(noncePattern))
+    })
+
+    it('FK-C11: kstDate rolls over at 00:00 KST', () => {
+        expect(kstDate(new Date('2026-12-14T14:59:59.999Z'))).toBe('2026-12-14')
+        expect(kstDate(new Date('2026-12-14T15:00:00.000Z'))).toBe('2026-12-15')
     })
 })

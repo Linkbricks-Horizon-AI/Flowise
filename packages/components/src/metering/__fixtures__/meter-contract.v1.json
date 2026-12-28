@@ -19,6 +19,10 @@
         "bufSettle": "{ns}:buf:settle",
         "bufCall": "{ns}:buf:call",
         "bufEnd": "{ns}:buf:end",
+        "bufBlock": "{ns}:buf:block",
+        "deadEnd": "{ns}:dead:end",
+        "endLock": "{ns}:endlock",
+        "flushCall": "{ns}:flush:call:{ts}:{rand}",
         "flushSettle": "{ns}:flush:settle:{ts}:{rand}",
         "dead": "{ns}:dead",
         "metrics": "{ns}:metrics:{YYYYMMDDHH}",
@@ -69,7 +73,10 @@
                 "segment",
                 "reason",
                 "savedSlotsCsv",
-                "finalizeNokey"
+                "finalizeNokey",
+                "segmentRunId",
+                "toolCodesJson",
+                "fxOverride"
             ]
         },
         "admit": {
@@ -104,20 +111,74 @@
         "settle_badstate",
         "nonce_missing",
         "flush_defer",
+        "call_invalid",
         "flush_dead",
         "ack_counter_expired",
         "flush_bad_envelope",
         "user_gone",
         "tool_unknown",
-        "end_foreign"
+        "end_foreign",
+        "end_retry",
+        "end_dead",
+        "buf_end_over",
+        "end_skipped_off"
     ],
+    "externalEvents": {
+        "stepPrefix": "ext:",
+        "callerFeatures": {
+            "n8n": "AUTOMATION"
+        },
+        "end": {
+            "list": "bufEnd",
+            "fields": ["v", "step", "attempt", "d", "u", "caller", "chatflowId", "status", "tools", "ts"],
+            "statuses": ["OK", "EMPTY", "ERROR", "STOPPED"]
+        },
+        "block": {
+            "list": "bufBlock",
+            "fields": ["v", "u", "caller", "chatflowId", "title", "ts"]
+        },
+        "samples": {
+            "noncePattern": "^[0-9a-f]{12}$",
+            "end": {
+                "v": 1,
+                "step": "ext:n8n:7b0e6a52-1f6b-4d8e-9d52-1d5a0a1b2c3d",
+                "attempt": "x1.abcdef012345",
+                "d": "2026-12-28",
+                "u": "11111111-1111-4111-8111-111111111111",
+                "caller": "n8n",
+                "chatflowId": "flow-1",
+                "status": "OK",
+                "tools": ["gmail"],
+                "ts": 1798419600000
+            },
+            "hold": {
+                "u": "11111111-1111-4111-8111-111111111111",
+                "d": "2026-12-28",
+                "g": "0",
+                "cl": "vora",
+                "f": "AUTOMATION",
+                "mode": "CHG",
+                "fx": "1",
+                "m": "1000",
+                "cap": "0123456789abcdef0123456789abcdef",
+                "nokey": "0",
+                "k:call-1": "1",
+                "c:x1.abcdef012345": "20000",
+                "n:x1": "abcdef012345"
+            },
+            "expected": {
+                "attemptId": "x1",
+                "costNano": "20000"
+            }
+        }
+    },
     "luaSha256": {
         "ensure": "c1138b744cfe382a608511fe4b23bf6e68a20f8d2d426e48663ea703e8702c23",
         "reset": "3f2b22b1ef0e07dbc14eb825f6a5509800d8f4dabcef5e127e3bfc656ff6ae06",
-        "settle": "f17bed3452b973df067e6437e25f847dc386d16e23604f3be8ccdc536f6ce5e0",
+        "settle": "788a71f27f51b183b5e13e28ca1dadea1803ceeeef9d2d0a972c7788c2aadbf5",
         "flushLease": "2d963e699e9b10d723e89d5db966bbbf4ca84f403a757ad88e6410a3bc7df3db",
         "flushRelease": "15c85e0726bb418d7f43e46264a80bbfadf4a2f73549c6cf85cee972b4ee515d",
         "flushAck": "0db004b43e8057fca98ce753f5ce7f4efca629a60ec9d1f13fa8eb288c3b44ca"
     },
-    "voraInternalKeys": ["flushSettle", "flushLock", "dead", "deadTotal", "welcome"]
+    "voraInternalKeys": ["flushCall", "flushSettle", "flushLock", "dead", "deadTotal", "welcome", "deadEnd", "endLock"]
 }

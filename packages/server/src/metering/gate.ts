@@ -1,9 +1,11 @@
 import { createHash, timingSafeEqual } from 'crypto'
 import type { NextFunction, Request, RequestHandler, Response } from 'express'
 import { metering } from 'flowise-components'
+import { externalCallerOf, handleExternal } from './externalGate'
 import { setRequestContext } from './requestContext'
 
 const CAP_PATTERN = /^[0-9a-f]{32}$/
+const STEP_FORBIDDEN = 'METER_STEP_FORBIDDEN'
 const ADMIT_OK: string[] = ['PASS', 'ADMITTED', 'NOKEY']
 
 const headerValue = (req: Request, name: string): string | undefined => {
@@ -25,8 +27,14 @@ const isVoraKeyFor = (req: Request, config: metering.MeteringConfig, ns: string)
     return createHash('sha256').update(bearer).digest('hex') === expected
 }
 
-type Decision = { kind: 'pass' } | { kind: 'context'; ctx: metering.MeteringJobContext } | { kind: 'block' }
+type Decision =
+    | { kind: 'pass' }
+    | { kind: 'context'; ctx: metering.MeteringJobContext }
+    | { kind: 'block' }
+    // 외부 호출자 스텝(`ext:`)을 VORA 경로·서명 없는 자식 헤더로 보냈다 — Flowise 만 발급할 수 있는 스텝이다.
+    | { kind: 'forged' }
 const PASS: Decision = { kind: 'pass' }
+const isExternalStep = (step: string) => step.startsWith(metering.EXTERNAL_STEP_PREFIX)
 
 async function decideTop(req: Request, raw: string): Promise<Decision> {
     const config = metering.getConfig()
@@ -38,6 +46,10 @@ async function decideTop(req: Request, raw: string): Promise<Decision> {
     if (!isVoraKeyFor(req, config, h.ns)) {
         metering.incrCounter('skip_foreign_key')
         return PASS
+    }
+    if (isExternalStep(h.s)) {
+        metering.incrCounter('ext_step_forged')
+        return { kind: 'forged' }
     }
     const mode = h.p === 'SYSTEM' ? 'SYS' : 'CHG'
     // retry=true 면 Lua 가 막음(③)만 건너뛰고 hold 는 만든다. HOLD 단계와 시스템 경로(SYS, 무차감)는 잔량으로 막지 않는다.
@@ -95,6 +107,10 @@ async function decideChild(req: Request): Promise<Decision> {
     }
     if (!isSignedChild(metering.getConfig(), child)) {
         metering.incrCounter('child_sig_invalid')
+        if (isExternalStep(child.step)) {
+            metering.incrCounter('ext_step_forged')
+            return { kind: 'forged' }
+        }
         return PASS
     }
     // hold 가 없거나 cap 이 다르면 lookupChild 가 child_cap_mismatch, Redis 실패는 lookup_fail 로 센다.
@@ -109,6 +125,11 @@ async function decideChild(req: Request): Promise<Decision> {
  */
 export function createGate(): RequestHandler {
     return (req: Request, res: Response, next: NextFunction) => {
+        const external = externalCallerOf(req)
+        if (external) {
+            void handleExternal(req, res, next, external)
+            return
+        }
         const raw = headerValue(req, metering.METER_HEADER_NAME)
         const step = headerValue(req, 'x-meter-step')
         if (raw === undefined && step === undefined) return next()
@@ -117,6 +138,10 @@ export function createGate(): RequestHandler {
             if (res.destroyed || res.socket?.destroyed || res.writableEnded) return
             if (decision.kind === 'block') {
                 res.status(403).json({ error: 'DAILY_USAGE_EXHAUSTED', code: 'DAILY_USAGE_EXHAUSTED' })
+                return
+            }
+            if (decision.kind === 'forged') {
+                res.status(400).json({ error: STEP_FORBIDDEN, code: STEP_FORBIDDEN })
                 return
             }
             if (decision.kind === 'context') setRequestContext(req, decision.ctx)

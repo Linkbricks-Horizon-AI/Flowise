@@ -8,6 +8,7 @@ export function createMeteringMock() {
         admit: jest.fn(real.admit),
         lookupChild: jest.fn(real.lookupChild),
         recordCall: jest.fn(real.recordCall),
+        pushExternalEvent: jest.fn(real.pushExternalEvent),
         incrCounter: jest.fn(real.incrCounter),
         runWithContext: jest.fn(real.runWithContext),
         // 시작 시 실제 연결을 열지 않는다 — 호출 여부만 확인한다.

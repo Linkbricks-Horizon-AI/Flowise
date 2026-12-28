@@ -36,6 +36,7 @@ import { SSEStreamer } from './utils/SSEStreamer'
 import { Telemetry } from './utils/telemetry'
 import { getTrustProxy } from './utils/trustProxy'
 import { validateAPIKey } from './utils/validateKey'
+import { metering } from 'flowise-components'
 import { registerMeteringGate } from './metering/register'
 import { getCorsOptions, getIframeSecurityHeaders, sanitizeMiddleware, validateCorsConfig } from './utils/XSS'
 
@@ -454,6 +455,7 @@ export class App {
             this.sseStreamer.stopHeartbeat()
             const removePromises: any[] = []
             removePromises.push(this.telemetry.flush())
+            removePromises.push(metering.flushExternalRetries())
             if (this.queueManager) {
                 removePromises.push(this.redisSubscriber.disconnect())
                 removePromises.push(this.queueManager.close())
