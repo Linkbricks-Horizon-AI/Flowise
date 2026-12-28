@@ -110,6 +110,8 @@ const initalizeUpstashRedis = async (nodeData: INodeData, options: ICommonObject
         orgId
     })
 
+    // Keep connection metadata out of serialized memory and trace payloads.
+    Object.defineProperty(memory, 'upstashBaseURL', { value: baseURL })
     return memory
 }
 

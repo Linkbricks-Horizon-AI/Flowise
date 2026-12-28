@@ -36,6 +36,7 @@ import FollowUpPrompts from '@/ui-component/extended/FollowUpPrompts'
 import FileUpload from '@/ui-component/extended/FileUpload'
 import PostProcessing from '@/ui-component/extended/PostProcessing'
 import McpServer from '@/ui-component/extended/McpServer'
+import IntelligentMemory from '@/ui-component/extended/IntelligentMemory'
 import DecisionTools from '@/ui-component/extended/DecisionTools'
 
 const CONFIGURATION_GROUPS = [
@@ -119,6 +120,13 @@ const CONFIGURATION_GROUPS = [
                 hideInAgentFlow: true
             },
             {
+                label: 'Intelligent Memory',
+                id: 'intelligentMemory',
+                icon: IconAdjustments,
+                description: 'Manage session history and personal preferences',
+                hideInAgentFlow: true
+            },
+            {
                 label: 'Analytics',
                 id: 'analyseChatflow',
                 icon: IconChartBar,
@@ -159,6 +167,8 @@ function getSectionStatus(sectionId, chatflow) {
     }
 
     switch (sectionId) {
+        case 'intelligentMemory':
+            return apiConfig?.intelligentMemory?.enabled === true
         case 'decisionTools':
             return apiConfig?.decisionTools?.enabled === true
         case 'rateLimit':
@@ -259,6 +269,8 @@ const ChatflowConfigurationDialog = ({ show, isAgentCanvas, dialogProps, onCance
     const renderContent = () => {
         const props = { dialogProps }
         switch (currentSection) {
+            case 'intelligentMemory':
+                return <IntelligentMemory />
             case 'decisionTools':
                 return <DecisionTools />
             case 'rateLimit':

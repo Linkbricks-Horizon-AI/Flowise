@@ -24,6 +24,7 @@ router.get(
 router.get(['/apikey/', '/apikey/:apikey'], chatflowsController.getChatflowByApiKey)
 
 // UPDATE
+router.patch('/:id/intelligent-memory', checkAnyPermission('chatflows:update'), chatflowsController.updateIntelligentMemory)
 router.patch('/:id/decision-tools', checkAnyPermission('chatflows:update,agentflows:update'), chatflowsController.updateDecisionTools)
 router.put(
     ['/', '/:id'],

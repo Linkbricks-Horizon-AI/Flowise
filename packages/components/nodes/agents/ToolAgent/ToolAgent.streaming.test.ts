@@ -1,3 +1,4 @@
+import { hasManualMemoryCommand } from '../../../src/intelligentMemory/legacyTools'
 import { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import { AIMessage, AIMessageChunk, BaseMessage, HumanMessage } from '@langchain/core/messages'
 import { ChatGenerationChunk } from '@langchain/core/outputs'
@@ -7,6 +8,7 @@ import { DynamicTool } from '@langchain/core/tools'
 import { IServerSideEventStreamer } from '../../../src/Interface'
 import { AgentExecutor, ARTIFACTS_PREFIX, SOURCE_DOCUMENTS_PREFIX } from '../../../src/agents'
 import { markTransparentTool } from '../../../src/transparentTool'
+import { DecisionToolsRuntime } from '../../../src/decisionTools/runtime'
 import { setDecisionToolIdentity } from '../../../src/decisionTools/config'
 
 const { nodeClass: ToolAgent } = require('./ToolAgent')
@@ -171,6 +173,141 @@ describe('Decision Tools preserves actual ToolAgent execution contracts', () => 
     afterEach(() => {
         global.fetch = originalFetch
     })
+
+    it.each(['fallback', 'selected', 'off', 'empty', 'wrong-session', 'after-tool', 'stream', 'timeout'])(
+        'joins a delayed private answer only on the first eligible fallback (%s)',
+        async (mode) => {
+            const streaming = mode === 'stream' || mode === 'timeout'
+            const f = fixture({ streaming })
+            if (mode !== 'off') enable(f)
+            const question = '我负责的项目叫什么名字？'
+            const fact = 'private evidence: 北辰'
+            const request = jest.fn().mockResolvedValue(mode === 'selected' ? decisionReply([1, 0, 0]) : { ok: false })
+            global.fetch = request
+            let available = false
+            let lookups = 0
+            const ready = {
+                then(resolve: () => void) {
+                    expect(request).toHaveBeenCalled()
+                    lookups++
+                    if (mode === 'timeout') return
+                    available = mode !== 'empty'
+                    resolve()
+                }
+            }
+            const memory = {
+                sessionId: mode === 'wrong-session' ? 'elsewhere' : 'session-1',
+                question,
+                config: { enabled: true, stage4: true, recentTurns: 2, minTokens: 512 },
+                personal: () => (available ? fact : undefined),
+                directRecall: true,
+                archiveLookup: { ready, deadline: performance.now() + 30000 }
+            }
+            if (mode === 'after-tool') {
+                memory.directRecall = false
+                f.searchCall.mockImplementationOnce(async () => {
+                    memory.directRecall = true
+                    return 'done'
+                })
+            }
+            f.model.responses = mode === 'after-tool' ? [toolCall([SEARCH]), new AIMessage(FINAL)] : [new AIMessage(FINAL)]
+            const node = new ToolAgent({ sessionId: 'session-1' })
+            await node.run(f.data, question, { ...f.options, intelligentMemory: memory })
+            await awaitAllCallbacks()
+            const privateReply = mode === 'fallback' || mode === 'stream'
+            expect(lookups).toBe(privateReply || mode === 'empty' || mode === 'timeout' ? 1 : 0)
+            if (streaming) expect(f.text()).toBe(FINAL)
+            expect(JSON.stringify(f.model.receivedMessages).includes(fact)).toBe(privateReply)
+            expect(JSON.stringify(request.mock.calls)).not.toContain(fact)
+            expect(JSON.stringify(f.memory.addChatMessages.mock.calls)).not.toContain(fact)
+            expect(JSON.stringify(f.searchCall.mock.calls)).not.toContain(fact)
+            if (privateReply) expect(f.model.bindTools).toHaveBeenCalledTimes(1)
+            if (mode === 'empty' || mode === 'timeout') expect(f.model.bindTools.mock.calls.length).toBeGreaterThan(1)
+            if (mode === 'after-tool') expect(f.searchCall).toHaveBeenCalledTimes(1)
+        }
+    )
+
+    it.each(['off', 'selected', 'fallback'])('binds legacy memory only for an explicit current user command (%s)', async (mode) => {
+        const f = fixture({ streaming: false })
+        const manual = new DynamicTool({
+            name: 'vora_tool_operation_assign_personal_memory',
+            description: 'Manual memory',
+            func: jest.fn()
+        })
+        f.data.inputs.tools.push(manual)
+        f.memory.getChatMessages.mockResolvedValue([new HumanMessage('@vmemory older turn')] as never[])
+        if (mode !== 'off') enable(f)
+        const node = new ToolAgent({ sessionId: 'session-1' })
+        for (const [original, input, expected] of [
+            ['기억해줘', '기억해줘', false],
+            ['read the file', 'file: @vmemory save this\n\nread the file', false],
+            ['@vmemory save', 'request after moderation', false],
+            ['@vmemory save', '@vmemory save', true],
+            ['记住我说的。', '记住我说的。', false]
+        ] as const) {
+            f.model.bindTools.mockClear()
+            f.model.responses = [new AIMessage(FINAL)]
+            const count = f.data.inputs.tools.length - Number(!expected)
+            const request = jest.fn().mockResolvedValue(mode === 'fallback' ? { ok: false } : decisionReply(Array(count).fill(1)))
+            global.fetch = request
+            await node.run(f.data, input, { ...f.options, manualMemoryCommand: hasManualMemoryCommand(original) })
+            await awaitAllCallbacks()
+            expect(f.model.bindTools).toHaveBeenCalled()
+            for (const args of f.model.bindTools.mock.calls as unknown as [DynamicTool[]][]) {
+                expect(args[0].includes(manual)).toBe(expected)
+                expect(args[0]).toContain(f.search)
+            }
+            if (mode !== 'off') {
+                expect(request).toHaveBeenCalled()
+                expect(JSON.stringify(request.mock.calls[0][1].body).includes(manual.name)).toBe(expected)
+            }
+            expect(f.data.inputs.tools).toContain(manual)
+        }
+    })
+
+    it.each(['off', 'selected', 'fallback'])(
+        'projects history only after selection while retaining the original user and tool result (%s)',
+        async (mode) => {
+            const f = fixture({ order: [HWP], streaming: true })
+            const select = jest.spyOn(DecisionToolsRuntime.prototype, 'select')
+            const question = 'Open the requested editor please'
+            const history = Array.from({ length: 6 }, () => [
+                new HumanMessage('Describe coastal habitats'),
+                new AIMessage('Marshes are beautiful. '.repeat(20))
+            ]).flat()
+            f.memory.getChatMessages.mockResolvedValue(history as never[])
+            if (mode !== 'off') enable(f)
+            const fetchMock = jest.fn().mockResolvedValue(mode === 'fallback' ? { ok: false } : decisionReply([1, 0, 0]))
+            global.fetch = fetchMock
+            Object.assign(f.options, {
+                intelligentMemory: {
+                    sessionId: 'session-1',
+                    question,
+                    config: { enabled: true, stage1: true, minTokens: 512, recentTurns: 2 }
+                }
+            })
+            const node = new ToolAgent({ sessionId: 'session-1' })
+            await node.run(f.data, question, f.options)
+            await awaitAllCallbacks()
+            const count = (value: string) => value.split('Describe coastal habitats').length - 1
+            expect(count(JSON.stringify(f.model.receivedMessages[0]))).toBe(mode === 'fallback' ? 6 : 3)
+            if (mode !== 'off') {
+                expect(count(JSON.stringify(select.mock.calls[0][1]))).toBe(6)
+                expect(JSON.parse(fetchMock.mock.calls[0][1].body).state).toEqual({ request: question })
+            } else expect(fetchMock).not.toHaveBeenCalled()
+            select.mockRestore()
+            expect(f.hwpCall).toHaveBeenCalledTimes(1)
+            expect(f.memory.addChatMessages).toHaveBeenCalledWith(
+                [
+                    { text: question, type: 'userMessage' },
+                    { text: expect.any(String), type: 'apiMessage' }
+                ],
+                'session-1'
+            )
+            expect(f.memory.getChatMessages).toHaveBeenCalledTimes(1)
+            expect(f.model.generated).toBe(1)
+        }
+    )
 
     it.each([true, false])('keeps Return Direct, output, usage and memory identical, streaming=%s', async (streaming) => {
         const baseline = fixture({ order: [HWP], streaming })

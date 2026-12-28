@@ -1,3 +1,4 @@
+import { admitMemory } from '../../services/intelligent-memory/runtime'
 import { Request, Response, NextFunction } from 'express'
 import { RateLimiterManager } from '../../utils/rateLimit'
 import chatflowsService from '../../services/chatflows'
@@ -95,6 +96,8 @@ const createPrediction = async (req: Request, res: Response, next: NextFunction)
                     res.setHeader('Cache-Control', 'no-cache')
                     res.setHeader('Connection', 'keep-alive')
                     res.setHeader('X-Accel-Buffering', 'no') //nginx config: https://serverfault.com/a/801629
+                    const memoryAck = admitMemory(req, chatflow)
+                    if (memoryAck) res.setHeader('X-Vora-Memory-Ack', memoryAck)
                     res.flushHeaders()
 
                     if (isQueueMode) {

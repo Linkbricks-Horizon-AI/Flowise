@@ -1,3 +1,5 @@
+import { currentTurnTools } from '../../../src/intelligentMemory/legacyTools'
+import { createMemoryProjection, privateAnswerOnly, waitForDirectRecall } from '../../../src/intelligentMemory/projection'
 import { flatten } from 'lodash'
 import { BaseMessage } from '@langchain/core/messages'
 import { ChatPromptValue } from '@langchain/core/prompt_values'
@@ -272,7 +274,10 @@ const prepareAgent = async (
     let systemMessage = nodeData.inputs?.systemMessage as string
     const originalSystemMessage = systemMessage
     let tools = nodeData.inputs?.tools
-    tools = flatten(tools).filter((t: any) => t != null)
+    const registered = flatten<{ name: string }>(tools).filter((t) => t != null)
+    // Authorize against both the original user request and the current moderated
+    // turn. An attachment, a prior turn or a model-generated tag is insufficient.
+    tools = currentTurnTools(registered, options?.manualMemoryCommand === true && !options?.intelligentMemory ? flowObj.input : undefined)
     const memoryKey = memory.memoryKey ? memory.memoryKey : 'chat_history'
     const inputKey = memory.inputKey ? memory.inputKey : 'input'
     const prependMessages = options?.prependMessages
@@ -343,6 +348,19 @@ const prepareAgent = async (
         modelWithTools = model.bindTools(tools)
     }
 
+    const project =
+        options?.intelligentMemory &&
+        !prependMessages?.length &&
+        !chatPromptTemplate &&
+        flowObj.sessionId === options.intelligentMemory.sessionId &&
+        flowObj.input === options.intelligentMemory.question
+            ? createMemoryProjection(options.intelligentMemory)
+            : undefined
+    const toolSafeProject =
+        project && options.intelligentMemory?.personal
+            ? createMemoryProjection({ ...options.intelligentMemory, personal: () => options.intelligentMemory?.notice })
+            : project
+    const defaultProject = tools.length > 0 ? toolSafeProject : project
     let runnableAgent = RunnableSequence.from([
         {
             [inputKey]: (i: { input: string; steps: ToolsAgentStep[] }) => i.input,
@@ -354,7 +372,11 @@ const prepareAgent = async (
             ...promptVariables
         },
         prompt,
-        (promptValue: ChatPromptValue) => withToolAvailabilityMessage(promptValue.toChatMessages(), tools.length > 0),
+        (promptValue: ChatPromptValue) =>
+            withToolAvailabilityMessage(
+                defaultProject ? defaultProject(promptValue.toChatMessages()) : promptValue.toChatMessages(),
+                tools.length > 0
+            ),
         modelWithTools,
         new ToolCallingAgentOutputParser()
     ])
@@ -367,7 +389,7 @@ const prepareAgent = async (
                 ? validateDecisionToolContext(
                       originalSystemMessage,
                       decisionOptions.manifest,
-                      new Set(tools.flatMap((t: any) => [t.name, getDecisionToolName(t)]))
+                      new Set(registered.flatMap((t: any) => [t.name, getDecisionToolName(t)]))
                   )
                 : undefined
         const runtime = new DecisionToolsRuntime(tools, {
@@ -402,11 +424,26 @@ const prepareAgent = async (
                         selectedValue = await selectedPrompt.invoke(values, config)
                     }
                 }
-                const bound = visibleTools.length ? model.bindTools!(visibleTools) : model
+                const afterTool = !!values.decisionSteps?.length
+                const fallbackMemory = project && runtime.didFallback && !afterTool ? options.intelligentMemory : undefined
+                if (fallbackMemory?.archiveLookup) {
+                    const waiting = waitForDirectRecall(fallbackMemory, config?.signal)
+                    if (waiting) await waiting
+                }
+                const privateOnly = privateAnswerOnly(fallbackMemory)
+                const allowTools = visibleTools.length > 0 && !privateOnly
+                const activeProject = allowTools || afterTool ? toolSafeProject : project
+                const bound = allowTools ? model.bindTools!(visibleTools) : model
                 // Returning a runnable preserves LangChain's stream traversal. Calling invoke() here
                 // would buffer the final model's tokens and break the existing SSE callbacks.
                 return RunnableSequence.from([
-                    () => withToolAvailabilityMessage(selectedValue.toChatMessages(), visibleTools.length > 0),
+                    () =>
+                        withToolAvailabilityMessage(
+                            activeProject
+                                ? activeProject(selectedValue.toChatMessages(), runtime.didFallback)
+                                : selectedValue.toChatMessages(),
+                            allowTools
+                        ),
                     bound
                 ])
             }),

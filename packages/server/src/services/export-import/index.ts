@@ -594,6 +594,10 @@ function reduceSpaceForChatflowFlowData(chatflows: ChatFlow[]) {
         if (!flow.apiConfig) continue
         try {
             const config = JSON.parse(flow.apiConfig)
+            if (config?.intelligentMemory) {
+                delete config.intelligentMemory
+                flow.apiConfig = JSON.stringify(config)
+            }
             if (config?.decisionTools) {
                 config.decisionTools = { ...config.decisionTools, enabled: false, credentialId: '', revision: 0 }
                 flow.apiConfig = JSON.stringify(config)

@@ -37,6 +37,7 @@ const deleteScheduleTriggerLogs = (id, logIds) => client.delete(`/chatflows/${id
 const updateDecisionTools = (id, body) => client.patch(`/chatflows/${id}/decision-tools`, body)
 
 export default {
+    updateIntelligentMemory: (id, body) => client.patch(`/chatflows/${id}/intelligent-memory`, body),
     updateDecisionTools,
     getAllChatflows,
     getAllAgentflows,

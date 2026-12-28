@@ -1,10 +1,12 @@
 import { Request } from 'express'
+import { getMemoryAdmission, memoryRunOptions } from '../services/intelligent-memory/runtime'
 import { decisionToolsRunOptions } from '../services/decision-tools'
 import * as path from 'path'
 import { DataSource } from 'typeorm'
 import { v4 as uuidv4 } from 'uuid'
 import { omit, cloneDeep } from 'lodash'
 import {
+    hasManualMemoryCommand,
     IFileUpload,
     convertSpeechToText,
     convertTextToSpeechStream,
@@ -304,6 +306,7 @@ const getSetVariableNodesOutput = (reactFlowNodes: IReactFlowNode[]) => {
  * Function to traverse the flow graph and execute the nodes
  */
 export const executeFlow = async ({
+    memoryScope,
     componentNodes,
     incomingInput,
     chatflow,
@@ -336,6 +339,9 @@ export const executeFlow = async ({
 
     let question = incomingInput.question || '' // Ensure question is never undefined
     let overrideConfig = incomingInput.overrideConfig ?? {}
+    // Capture the user's original message before file text, transcription, or
+    // downstream tool output can become part of the agent's final input.
+    const manualMemoryCommand = !isTool && !isEvaluation && !evaluationRunId && hasManualMemoryCommand(incomingInput.question)
     const uploads = incomingInput.uploads
     const prependMessages = incomingInput.history ?? []
     const streaming = incomingInput.streaming ?? false
@@ -766,8 +772,29 @@ export const executeFlow = async ({
         const finalQuestion = uploadedFilesContent ? `${uploadedFilesContent}\n\n${incomingInput.question}` : incomingInput.question
 
         /*** Prepare run params ***/
+        // Signed, opted-in predictions only. Do not log the user, session, question, hint or tool names.
+        const traceMemory = !!memoryScope && process.env.VORA_MEMORY_TRACE === 'true'
+        let projectionMetric: Record<string, number | boolean> | undefined
+        let decisionFallback = false
         const runParams = {
+            ...(!isTool &&
+                !isInternal &&
+                !isEvaluation &&
+                !evaluationRunId &&
+                !files?.length &&
+                !uploads?.length &&
+                !prependMessages.length &&
+                !uploadedFilesContent &&
+                !('form' in incomingInput) &&
+                !('humanInput' in incomingInput) &&
+                endingNodeData.name === 'toolAgent' &&
+                sessionId === chatId &&
+                memoryRunOptions(chatflow, sessionId, finalQuestion, endingNodeData.inputs?.memory, memoryScope, (metric) => {
+                    if (traceMemory) projectionMetric ??= metric
+                    else logger.debug('[IntelligentMemory] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
+                })),
             ...decisionToolsRunOptions(appDataSource, chatflow, incomingInput, signal, (metric) => {
+                if (traceMemory && metric.fallback) decisionFallback = true
                 logger.debug('[DecisionTools] ' + JSON.stringify({ workflowId: chatflowid, ...metric }))
             }),
             orgId,
@@ -787,11 +814,29 @@ export const executeFlow = async ({
             streamProgress: incomingInput.streamProgress === true,
             evaluationRunId,
             updateStorageUsage,
-            checkStorage
+            checkStorage,
+            manualMemoryCommand
         }
 
         /*** Run the ending node ***/
         let result = await endingNodeInstance.run(endingNodeData, finalQuestion, runParams)
+        if (traceMemory) {
+            try {
+                const runtime = runParams.intelligentMemory
+                const diagnostics = {
+                    workflowId: chatflowid,
+                    projected: !!projectionMetric && !projectionMetric.guard,
+                    runtime: !!runtime,
+                    sessionMatches: sessionId === chatId,
+                    connected: !!endingNodeData.inputs?.memory?.upstashBaseURL,
+                    decisionFallback,
+                    ...projectionMetric
+                }
+                logger.info('[IntelligentMemory] ' + JSON.stringify(diagnostics))
+            } catch {
+                // Diagnostics must never fail a completed prediction.
+            }
+        }
 
         result = typeof result === 'string' ? { text: result } : result
 
@@ -1075,7 +1120,9 @@ export const utilBuildChatflow = async (
 
         await checkPredictions(orgId, subscriptionId, appServer.usageCacheManager)
 
+        const scope = getMemoryAdmission(req)
         const executeData: IExecuteFlowParams = {
+            ...(scope && { memoryScope: scope }),
             incomingInput, // Use the defensively created incomingInput variable
             chatflow,
             chatId,
