@@ -12,13 +12,20 @@ import {
     callInvocation
 } from './lua'
 import { EXTERNAL_STEP_PREFIX, METER_NS, kstDate, kstHourKey, meterKeys } from './keys'
-import { END_EVENT_FIELDS, BLOCK_EVENT_FIELDS, END_STATUSES, EXTERNAL_CALLER_FEATURES, buildEndEvent } from './external'
+import {
+    END_EVENT_FIELDS,
+    BLOCK_EVENT_FIELDS,
+    END_STATUSES,
+    EXTERNAL_CALLER_CLIENTS,
+    EXTERNAL_CALLER_FEATURES,
+    buildEndEvent
+} from './external'
 import { generateNonce } from './context'
 import { METER_HEADER_FIELDS, METER_HEADER_NAME, parseMeterHeader } from './header'
 
 // 이 사본은 VORA 계약(meter-contract.v1.json)의 복사본이다. 어느 쪽이든 바뀌면 FK-C01 이 깨져 양쪽 검토를 강제한다.
 // 고정값은 VORA 계약에 externalEvents(끝남·막힘)가 더해진 판의 canonical sha256 이다.
-const CONTRACT_CANONICAL_SHA256 = 'bb31afc816a96c3c5595f0cf72b10f84001b6b08ee9f39dfa561b7c106d6133a'
+const CONTRACT_CANONICAL_SHA256 = '7fed0c23321fd71fe562408414389f29df6b65aa43fb5ec05e8656ade0d9cdfb'
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const canonicalize = (value: unknown): unknown =>
@@ -202,6 +209,7 @@ describe('metering contract (FK-C)', () => {
         expect([...BLOCK_EVENT_FIELDS]).toEqual(ev.block.fields)
         expect([...END_STATUSES]).toEqual(ev.end.statuses)
         expect(EXTERNAL_CALLER_FEATURES).toEqual(ev.callerFeatures)
+        expect(EXTERNAL_CALLER_CLIENTS).toEqual(ev.callerClients)
     })
 
     it('K-1: Flowise 가 실제로 만드는 끝남 이벤트·nonce 가 계약 샘플과 같다(hold 는 external.integration 의 K-1)', () => {

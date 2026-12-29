@@ -5,10 +5,19 @@ import { getConfig, type MeteringConfig } from './config'
  * 외부 호출자(n8n 등) 입구 설정과 이벤트 모양. VORA 계약(meter-contract.v1.json `externalEvents`)의 거울이다.
  * `METERING_EXTERNAL_CALLERS_ENABLED=true` 가 아니면 이 모듈은 아무것도 등록하지 않는다 — 기존 동작과 100% 같다.
  */
-export type ExternalCallerName = 'n8n'
+export type ExternalCallerName = 'n8n' | 'vivi' | 'docs'
+/** 장부(`usage_ledger.client`)에 남는 값. VORA DB 제약(`vora`·`vivi`·`docs`)과 같다. */
+export type MeterClient = 'vora' | 'vivi' | 'docs'
+const METER_CLIENTS: readonly string[] = ['vora', 'vivi', 'docs']
+export const isMeterClient = (value: unknown): value is MeterClient => typeof value === 'string' && METER_CLIENTS.includes(value)
 
 /** 호출자 → 장부 feature. 계약 `externalEvents.callerFeatures` 와 같아야 한다(FK-C10). */
-export const EXTERNAL_CALLER_FEATURES = { n8n: 'AUTOMATION' } as const
+export const EXTERNAL_CALLER_FEATURES = { n8n: 'AUTOMATION', vivi: 'VIVI', docs: 'DOCS' } as const
+/** 호출자 → 장부 client. n8n 은 기존대로 `vora`(기능 AUTOMATION 으로 구분), VIVI·DOCS 는 자기 이름. */
+export const EXTERNAL_CALLER_CLIENTS = { n8n: 'vora', vivi: 'vivi', docs: 'docs' } as const satisfies Record<
+    ExternalCallerName,
+    MeterClient
+>
 export const END_EVENT_FIELDS = ['v', 'step', 'attempt', 'd', 'u', 'caller', 'chatflowId', 'status', 'tools', 'ts'] as const
 export const BLOCK_EVENT_FIELDS = ['v', 'u', 'caller', 'chatflowId', 'title', 'ts'] as const
 export const END_STATUSES = ['OK', 'EMPTY', 'ERROR', 'STOPPED'] as const
@@ -24,6 +33,8 @@ const MAX_CONCURRENT_LIMIT = 1000
 
 export interface ExternalCallerEntry {
     caller: ExternalCallerName
+    /** 이 호출자가 hold·장부에 남기는 client */
+    client: MeterClient
     ns: string
     /** 소문자 hex sha256 배열 — 교체 중에는 새 key 와 옛 key 가 함께 있을 수 있다. */
     keyHashes: readonly string[]
@@ -53,6 +64,40 @@ const CALLERS = [
                 charge: 'METERING_N8N_CHARGE_STG'
             },
             { ns: 'm:prd', keys: 'METERING_N8N_KEY_HASHES_PRD', chatflows: 'METERING_N8N_CHATFLOWS_PRD', charge: 'METERING_N8N_CHARGE_PRD' }
+        ]
+    },
+    {
+        caller: 'vivi',
+        environments: [
+            {
+                ns: 'm:stg',
+                keys: 'METERING_VIVI_KEY_HASHES_STG',
+                chatflows: 'METERING_VIVI_CHATFLOWS_STG',
+                charge: 'METERING_VIVI_CHARGE_STG'
+            },
+            {
+                ns: 'm:prd',
+                keys: 'METERING_VIVI_KEY_HASHES_PRD',
+                chatflows: 'METERING_VIVI_CHATFLOWS_PRD',
+                charge: 'METERING_VIVI_CHARGE_PRD'
+            }
+        ]
+    },
+    {
+        caller: 'docs',
+        environments: [
+            {
+                ns: 'm:stg',
+                keys: 'METERING_DOCS_KEY_HASHES_STG',
+                chatflows: 'METERING_DOCS_CHATFLOWS_STG',
+                charge: 'METERING_DOCS_CHARGE_STG'
+            },
+            {
+                ns: 'm:prd',
+                keys: 'METERING_DOCS_KEY_HASHES_PRD',
+                chatflows: 'METERING_DOCS_CHATFLOWS_PRD',
+                charge: 'METERING_DOCS_CHARGE_PRD'
+            }
         ]
     }
 ] as const
@@ -133,7 +178,14 @@ function resolve(env: NodeJS.ProcessEnv, base: MeteringConfig): ExternalConfig {
             warnOnce(`${r.envName} needs at least one valid key hash and one chatflow id — ${r.caller}/${r.ns} is not registered`)
             continue
         }
-        entries.push({ caller: r.caller, ns: r.ns, keyHashes, chatflows: r.chatflows, charge: r.charge })
+        entries.push({
+            caller: r.caller,
+            client: EXTERNAL_CALLER_CLIENTS[r.caller],
+            ns: r.ns,
+            keyHashes,
+            chatflows: r.chatflows,
+            charge: r.charge
+        })
     }
     return { enabled: entries.length > 0, entries, maxConcurrent }
 }

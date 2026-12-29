@@ -33,7 +33,13 @@ const ENV_KEYS = [
     'METERING_N8N_CHARGE_STG',
     'METERING_N8N_KEY_HASHES_PRD',
     'METERING_N8N_CHATFLOWS_PRD',
-    'METERING_N8N_CHARGE_PRD'
+    'METERING_N8N_CHARGE_PRD',
+    'METERING_VIVI_KEY_HASHES_STG',
+    'METERING_VIVI_CHATFLOWS_STG',
+    'METERING_VIVI_CHARGE_STG',
+    'METERING_DOCS_KEY_HASHES_STG',
+    'METERING_DOCS_CHATFLOWS_STG',
+    'METERING_DOCS_CHARGE_STG'
 ]
 const setEnv = (over: Record<string, string | undefined> = {}) => {
     for (const k of ENV_KEYS) delete process.env[k]
@@ -51,6 +57,10 @@ const setEnv = (over: Record<string, string | undefined> = {}) => {
         METERING_N8N_KEY_HASHES_PRD: sha(N8N_PRD),
         METERING_N8N_CHATFLOWS_PRD: 'flow-prd',
         METERING_N8N_CHARGE_PRD: 'true',
+        METERING_VIVI_KEY_HASHES_STG: sha('vivi-stg-key'),
+        METERING_VIVI_CHATFLOWS_STG: 'flow-vivi',
+        METERING_DOCS_KEY_HASHES_STG: sha('docs-stg-key'),
+        METERING_DOCS_CHATFLOWS_STG: 'flow-docs',
         ...over
     })
     for (const k of Object.keys(over)) if (over[k] === undefined) delete process.env[k]
@@ -167,6 +177,30 @@ describe('FK-X11 외부 호출자 정상 입구', () => {
             external: { caller: 'n8n', chatflowId: 'flow-1' }
         })
         expect(mockMetering.pushExternalEvent).not.toHaveBeenCalled()
+    })
+
+    it.each([
+        ['vivi', 'vivi-stg-key', 'flow-vivi', 'VIVI'],
+        ['docs', 'docs-stg-key', 'flow-docs', 'DOCS']
+    ])(
+        '계획 83: %s 는 기본 기록만(SYS) — client·feature 가 호출자 이름이고 잔량으로 막지 않는다(retry=true)',
+        async (caller, key, flow, feature) => {
+            const { app, seen } = build()
+            const res = await call(app, key, { 'x-vora-user': USER }, flow)
+            expect(res.status).toBe(200)
+            const args = mockMetering.admit.mock.calls[0][0]
+            expect(args).toMatchObject({ ns: NS, client: caller, mode: 'SYS', retry: true, feature })
+            expect(args.step).toMatch(new RegExp(`^ext:${caller}:`))
+            expect(seen.ctx).toMatchObject({ client: caller, feature, mode: 'SYS', external: { caller, chatflowId: flow } })
+            expect(mockMetering.pushExternalEvent).not.toHaveBeenCalled()
+        }
+    )
+
+    it('계획 83: vivi key 로 docs chatflow 를 부르면 403 (호출자별 허용 chatflow)', async () => {
+        const { app } = build()
+        const res = await call(app, 'vivi-stg-key', { 'x-vora-user': USER }, 'flow-docs')
+        expect(res.status).toBe(403)
+        expect(res.body.code).toBe('EXTERNAL_CHATFLOW_FORBIDDEN')
     })
 
     it('요청마다 새 스텝 id (같은 회원 두 건은 서로 다른 스텝)', async () => {

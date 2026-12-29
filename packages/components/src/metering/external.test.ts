@@ -3,6 +3,7 @@ import { resetConfigState } from './config'
 import {
     buildBlockEvent,
     buildEndEvent,
+    EXTERNAL_CALLER_FEATURES,
     getExternalConfig,
     matchExternalCaller,
     resetExternalConfigState,
@@ -97,6 +98,46 @@ describe('external caller config (FK-X01)', () => {
         const env = { ...base, ...external, METERING_N8N_CHARGE_PRD: 'true' }
         expect(matchExternalCaller('n8n-stg-key', env)?.charge).toBe(false)
         expect(matchExternalCaller('n8n-prd-key', env)?.charge).toBe(true)
+    })
+
+    describe('vivi · docs 호출자 (계획 83)', () => {
+        const VIVI_STG = 'vivi-stg-key'
+        const DOCS_PRD = 'docs-prd-key'
+        const more: Record<string, string> = {
+            METERING_VIVI_KEY_HASHES_STG: sha(VIVI_STG),
+            METERING_VIVI_CHATFLOWS_STG: 'vivi-flow',
+            METERING_DOCS_KEY_HASHES_PRD: sha(DOCS_PRD),
+            METERING_DOCS_CHATFLOWS_PRD: 'docs-flow-1,docs-flow-2'
+        }
+        const env = { ...base, ...external, ...more }
+
+        it('key 로 호출자·장부 client·feature 가 정해진다', () => {
+            expect(matchExternalCaller(VIVI_STG, env)).toMatchObject({
+                caller: 'vivi',
+                client: 'vivi',
+                ns: 'm:stg',
+                chatflows: ['vivi-flow']
+            })
+            expect(matchExternalCaller(DOCS_PRD, env)).toMatchObject({ caller: 'docs', client: 'docs', ns: 'm:prd' })
+            expect(matchExternalCaller('n8n-stg-key', env)).toMatchObject({ caller: 'n8n', client: 'vora' })
+        })
+
+        it('차감은 기본 꺼짐(기록만)이고 호출자·환경별 env 로만 켠다', () => {
+            expect(matchExternalCaller(VIVI_STG, env)?.charge).toBe(false)
+            expect(matchExternalCaller(DOCS_PRD, env)?.charge).toBe(false)
+            const on = { ...env, METERING_DOCS_CHARGE_PRD: 'true' }
+            expect(matchExternalCaller(DOCS_PRD, on)?.charge).toBe(true)
+            expect(matchExternalCaller(VIVI_STG, on)?.charge).toBe(false)
+        })
+
+        it('호출자끼리 key 해시가 겹치면 겹친 해시는 둘 다 무효다(서버별 key 분리 강제)', () => {
+            const shared = { ...env, METERING_DOCS_KEY_HASHES_STG: sha(VIVI_STG), METERING_DOCS_CHATFLOWS_STG: 'docs-flow' }
+            expect(matchExternalCaller(VIVI_STG, shared)).toBeUndefined()
+        })
+
+        it('장부 feature 는 호출자별로 정해진다', () => {
+            expect(EXTERNAL_CALLER_FEATURES).toEqual({ n8n: 'AUTOMATION', vivi: 'VIVI', docs: 'DOCS' })
+        })
     })
 
     it('unknown / empty / near-miss bearers never match', () => {

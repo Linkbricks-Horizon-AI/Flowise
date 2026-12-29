@@ -470,8 +470,12 @@ describe('lookupChild validation of the stored hold', () => {
         })
     })
 
+    it.each(['vivi', 'docs'])('returns the parent context for an external %s hold (child flows keep the caller client)', async (cl) => {
+        expect(await lookup([CAP, 'u-1', '2026-12-14', 'CHAT', 'CHG', cl])).toMatchObject({ client: cl, child: true, ns: 'm:stg' })
+    })
+
     it.each([
-        ['client is not vora', [CAP, 'u-1', '2026-12-14', 'CHAT', 'CHG', 'vivi']],
+        ['client is unknown', [CAP, 'u-1', '2026-12-14', 'CHAT', 'CHG', 'other']],
         ['client missing', [CAP, 'u-1', '2026-12-14', 'CHAT', 'CHG', null]],
         ['mode unknown', [CAP, 'u-1', '2026-12-14', 'CHAT', 'metered', 'vora']],
         ['mode missing', [CAP, 'u-1', '2026-12-14', 'CHAT', null, 'vora']],

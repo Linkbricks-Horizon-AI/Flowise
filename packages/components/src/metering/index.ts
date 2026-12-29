@@ -22,6 +22,7 @@ export {
 } from './header'
 export { EXTERNAL_STEP_PREFIX, isValidNs, kstDate, kstHourKey, meterKeys } from './keys'
 export {
+    EXTERNAL_CALLER_CLIENTS,
     EXTERNAL_CALLER_FEATURES,
     buildBlockEvent,
     buildEndEvent,

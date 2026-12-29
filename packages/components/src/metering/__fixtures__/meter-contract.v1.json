@@ -126,7 +126,14 @@
     "externalEvents": {
         "stepPrefix": "ext:",
         "callerFeatures": {
-            "n8n": "AUTOMATION"
+            "n8n": "AUTOMATION",
+            "vivi": "VIVI",
+            "docs": "DOCS"
+        },
+        "callerClients": {
+            "n8n": "vora",
+            "vivi": "vivi",
+            "docs": "docs"
         },
         "end": {
             "list": "bufEnd",

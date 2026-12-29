@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'crypto'
 import Redis from 'ioredis'
 import { getConfig, type MeteringConfig } from './config'
-import { getExternalConfig } from './external'
+import { getExternalConfig, isMeterClient } from './external'
 import type { MeteringJobContext } from './context'
 import { EXTERNAL_STEP_PREFIX, isValidNs, meterKeys } from './keys'
 import { ADMIT_CODES, ADMIT_LUA, CALL_CODES, CALL_LUA, admitInvocation, callInvocation, type AdmitArgs, type CallArgs } from './lua'
@@ -302,9 +302,9 @@ export async function lookupChild(ns: string, step: string, cap: string): Promis
                 'mode',
                 'cl'
             )
-            if (!holdCap || !sameCap(holdCap, cap) || !user || !date || !feature || cl !== 'vora') return NO_PARENT
+            if (!holdCap || !sameCap(holdCap, cap) || !user || !date || !feature || !isMeterClient(cl)) return NO_PARENT
             if (mode !== 'CHG' && mode !== 'SYS') return NO_PARENT
-            return { v: 1 as const, client: 'vora' as const, step, user, date, feature, mode, cap, child: true, ns }
+            return { v: 1 as const, client: cl, step, user, date, feature, mode, cap, child: true, ns }
         },
         poolOfStep(step)
     )
