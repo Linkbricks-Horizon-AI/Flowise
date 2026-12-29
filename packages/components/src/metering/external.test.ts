@@ -119,7 +119,7 @@ describe('external caller config (FK-X01)', () => {
                 chatflows: ['vivi-flow']
             })
             expect(matchExternalCaller(DOCS_PRD, env)).toMatchObject({ caller: 'docs', client: 'docs', ns: 'm:prd' })
-            expect(matchExternalCaller('n8n-stg-key', env)).toMatchObject({ caller: 'n8n', client: 'vora' })
+            expect(matchExternalCaller('n8n-stg-key', env)).toMatchObject({ caller: 'n8n', client: 'n8n' })
         })
 
         it('차감은 기본 꺼짐(기록만)이고 호출자·환경별 env 로만 켠다', () => {

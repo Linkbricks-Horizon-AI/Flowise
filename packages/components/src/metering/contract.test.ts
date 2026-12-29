@@ -25,7 +25,7 @@ import { METER_HEADER_FIELDS, METER_HEADER_NAME, parseMeterHeader } from './head
 
 // 이 사본은 VORA 계약(meter-contract.v1.json)의 복사본이다. 어느 쪽이든 바뀌면 FK-C01 이 깨져 양쪽 검토를 강제한다.
 // 고정값은 VORA 계약에 externalEvents(끝남·막힘)가 더해진 판의 canonical sha256 이다.
-const CONTRACT_CANONICAL_SHA256 = '7fed0c23321fd71fe562408414389f29df6b65aa43fb5ec05e8656ade0d9cdfb'
+const CONTRACT_CANONICAL_SHA256 = '12719e0dc1c1f3b7f8dfeb0a06eb4d2fe15e41244be7a6bdd8b7694921153ccd'
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const canonicalize = (value: unknown): unknown =>

@@ -6,18 +6,15 @@ import { getConfig, type MeteringConfig } from './config'
  * `METERING_EXTERNAL_CALLERS_ENABLED=true` 가 아니면 이 모듈은 아무것도 등록하지 않는다 — 기존 동작과 100% 같다.
  */
 export type ExternalCallerName = 'n8n' | 'vivi' | 'docs'
-/** 장부(`usage_ledger.client`)에 남는 값. VORA DB 제약(`vora`·`vivi`·`docs`)과 같다. */
-export type MeterClient = 'vora' | 'vivi' | 'docs'
-const METER_CLIENTS: readonly string[] = ['vora', 'vivi', 'docs']
+/** 장부(`usage_ledger.client`)에 남는 값. VORA DB 제약(`vora`·`vivi`·`docs`·`n8n`)과 같다. */
+export type MeterClient = 'vora' | 'vivi' | 'docs' | 'n8n'
+const METER_CLIENTS: readonly string[] = ['vora', 'vivi', 'docs', 'n8n']
 export const isMeterClient = (value: unknown): value is MeterClient => typeof value === 'string' && METER_CLIENTS.includes(value)
 
 /** 호출자 → 장부 feature. 계약 `externalEvents.callerFeatures` 와 같아야 한다(FK-C10). */
 export const EXTERNAL_CALLER_FEATURES = { n8n: 'AUTOMATION', vivi: 'VIVI', docs: 'DOCS' } as const
-/** 호출자 → 장부 client. n8n 은 기존대로 `vora`(기능 AUTOMATION 으로 구분), VIVI·DOCS 는 자기 이름. */
-export const EXTERNAL_CALLER_CLIENTS = { n8n: 'vora', vivi: 'vivi', docs: 'docs' } as const satisfies Record<
-    ExternalCallerName,
-    MeterClient
->
+/** 호출자 → 장부 client. 호출자 이름 그대로 남긴다. */
+export const EXTERNAL_CALLER_CLIENTS = { n8n: 'n8n', vivi: 'vivi', docs: 'docs' } as const satisfies Record<ExternalCallerName, MeterClient>
 export const END_EVENT_FIELDS = ['v', 'step', 'attempt', 'd', 'u', 'caller', 'chatflowId', 'status', 'tools', 'ts'] as const
 export const BLOCK_EVENT_FIELDS = ['v', 'u', 'caller', 'chatflowId', 'title', 'ts'] as const
 export const END_STATUSES = ['OK', 'EMPTY', 'ERROR', 'STOPPED'] as const

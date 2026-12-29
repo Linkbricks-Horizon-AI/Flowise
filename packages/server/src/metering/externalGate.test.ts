@@ -154,7 +154,7 @@ describe('FK-X11 외부 호출자 정상 입구', () => {
         expect(args).toMatchObject({
             ns: NS,
             user: USER.toLowerCase(),
-            client: 'vora',
+            client: 'n8n',
             metered: true,
             mode: 'CHG',
             fx: '1',
@@ -166,7 +166,7 @@ describe('FK-X11 외부 호출자 정상 입구', () => {
         expect(args.date).toBe(mockMetering.kstDate(new Date()))
         expect(seen.ctx).toMatchObject({
             v: 1,
-            client: 'vora',
+            client: 'n8n',
             step: args.step,
             user: USER.toLowerCase(),
             feature: 'AUTOMATION',
@@ -384,7 +384,7 @@ describe('FK-X14 스텝 위조 불가', () => {
         const sig = mockMetering.childSig(sha(VORA_KEY), NS, step, CAP)
         mockMetering.lookupChild.mockResolvedValue({
             v: 1,
-            client: 'vora',
+            client: 'n8n',
             step,
             user: USER.toLowerCase(),
             date: '2026-12-28',
