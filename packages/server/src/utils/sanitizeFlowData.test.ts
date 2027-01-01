@@ -1,4 +1,5 @@
-import { sanitizeFlowDataForPublicEndpoint } from './sanitizeFlowData'
+import { IChatFlow } from '../Interface'
+import { sanitizeChatflowForPublicEndpoint, sanitizeFlowDataForPublicEndpoint } from './sanitizeFlowData'
 
 const makeFlowData = (nodes: object[], edges: object[] = []) => JSON.stringify({ nodes, edges, viewport: { x: 0, y: 0, zoom: 1 } })
 
@@ -165,5 +166,26 @@ describe('sanitizeFlowDataForPublicEndpoint', () => {
         expect(() => sanitizeFlowDataForPublicEndpoint(flowData)).not.toThrow()
         const result = JSON.parse(sanitizeFlowDataForPublicEndpoint(flowData))
         expect(result.nodes[0].data.inputs.foo).toBe('bar')
+    })
+})
+
+describe('sanitizeChatflowForPublicEndpoint', () => {
+    it('removes settings holding credentials and keeps the fields the public chatbot page reads', () => {
+        const secret = JSON.stringify({ openai: { credentialId: 'cred-1' }, token: 'token-1' })
+        const result = sanitizeChatflowForPublicEndpoint({
+            id: 'flow-1',
+            type: 'CHATFLOW',
+            apikeyid: 'key-1',
+            chatbotConfig: '{}',
+            flowData: makeFlowData([makeNode({}, [], { credential: 'cred-1' })]),
+            textToSpeech: secret,
+            speechToText: secret,
+            analytic: secret,
+            followUpPrompts: secret,
+            mcpServerConfig: secret
+        } as unknown as IChatFlow)
+
+        expect(result).toMatchObject({ id: 'flow-1', type: 'CHATFLOW', apikeyid: 'key-1', chatbotConfig: '{}' })
+        expect(JSON.stringify(result)).not.toMatch(/cred-1|token-1/)
     })
 })
