@@ -1,3 +1,4 @@
+import type { MeterClient } from './external'
 import { generateCap } from './context'
 import { kstHourKey, meterKeys } from './keys'
 
@@ -123,7 +124,7 @@ export interface AdmitArgs {
     step: string
     user: string
     date: string
-    client: 'vora'
+    client: MeterClient
     metered: boolean
     mode: 'CHG' | 'SYS'
     fx: string

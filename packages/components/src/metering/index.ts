@@ -20,8 +20,32 @@ export {
     type ParsedChildHeaders,
     type ParsedMeterHeader
 } from './header'
-export { isValidNs, kstHourKey, meterKeys } from './keys'
+export { EXTERNAL_STEP_PREFIX, isValidNs, kstDate, kstHourKey, meterKeys } from './keys'
+export {
+    EXTERNAL_CALLER_CLIENTS,
+    EXTERNAL_CALLER_FEATURES,
+    buildBlockEvent,
+    buildEndEvent,
+    getExternalConfig,
+    matchExternalCaller,
+    type BlockEvent,
+    type EndStatus,
+    type ExternalCallerEntry,
+    type ExternalCallerName,
+    type ExternalConfig
+} from './external'
 export type { AdmitArgs, CallArgs } from './lua'
-export { admit, getCounters, incrCounter, lookupChild, recordCall, warmUp, type AdmitResult, type CallResult } from './redis'
+export {
+    admit,
+    getCounters,
+    incrCounter,
+    flushExternalRetries,
+    lookupChild,
+    pushExternalEvent,
+    recordCall,
+    warmUp,
+    type AdmitResult,
+    type CallResult
+} from './redis'
 export { runWithRecorder } from './langchainScope'
 export { recordExternalCall, type ExternalCall } from './recorder'

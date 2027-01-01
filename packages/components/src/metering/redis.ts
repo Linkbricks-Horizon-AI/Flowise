@@ -1,8 +1,9 @@
 import { timingSafeEqual } from 'crypto'
 import Redis from 'ioredis'
 import { getConfig, type MeteringConfig } from './config'
+import { getExternalConfig, isMeterClient } from './external'
 import type { MeteringJobContext } from './context'
-import { isValidNs, meterKeys } from './keys'
+import { EXTERNAL_STEP_PREFIX, isValidNs, meterKeys } from './keys'
 import { ADMIT_CODES, ADMIT_LUA, CALL_CODES, CALL_LUA, admitInvocation, callInvocation, type AdmitArgs, type CallArgs } from './lua'
 
 // 차감 전용 Redis 연결. Flowise 큐·캐시용 Redis(REDIS_URL)와 분리되며, 모든 실패는 null 로 돌려 호출자가 통과시킨다(fail-open).
@@ -19,9 +20,26 @@ const CAP_PATTERN = /^[0-9a-f]{32}$/
 type MeteringRedis = Redis & {
     meterAdmit(...keysAndArgv: string[]): Promise<unknown>
     meterCall(...keysAndArgv: string[]): Promise<unknown>
+    meterPush(...keysAndArgv: string[]): Promise<unknown>
 }
 
+// 외부 호출자(스텝이 `ext:`) 트래픽은 별도 연결을 쓴다 — 폭주해도 VORA 경로의 연결·동시 명령 상한·쿨다운을 쓰지 않는다.
+type Pool = 'main' | 'external'
+const EXTERNAL_PREFIX = 'ext|'
+const poolOfStep = (step: unknown): Pool => (typeof step === 'string' && step.startsWith(EXTERNAL_STEP_PREFIX) ? 'external' : 'main')
+const holderId = (pool: Pool, url: string) => (pool === 'external' ? `${EXTERNAL_PREFIX}${url}` : url)
+const urlOfId = (id: string) => (id.startsWith(EXTERNAL_PREFIX) ? id.slice(EXTERNAL_PREFIX.length) : id)
+
+// 외부 호출자 끝남·막힘 이벤트를 목록에 넣는다. 상한을 넘으면 넣지 않는다(-1) — 소비가 멈춘 채 Redis 가 차는 것을 막는다.
+const PUSH_LUA = `
+if redis.call('LLEN', KEYS[1]) >= tonumber(ARGV[2]) then return -1 end
+return redis.call('RPUSH', KEYS[1], ARGV[1])
+`
+const EVENT_LIST_MAX = 400000
+
 interface Holder {
+    id: string
+    pool: Pool
     url: string
     client: MeteringRedis
     connecting?: Promise<void>
@@ -60,6 +78,7 @@ function createClient(url: string): MeteringRedis {
     })
     client.defineCommand('meterAdmit', { numberOfKeys: 3, lua: ADMIT_LUA })
     client.defineCommand('meterCall', { numberOfKeys: 3, lua: CALL_LUA })
+    client.defineCommand('meterPush', { numberOfKeys: 1, lua: PUSH_LUA })
     return client
 }
 
@@ -68,19 +87,20 @@ function reconcile(config: MeteringConfig): void {
     if (config === reconciledWith) return
     reconciledWith = config
     const activeUrls = new Set(config.enabled ? Object.values(config.redisUrls) : [])
-    for (const [u, h] of holders) {
-        if (activeUrls.has(u)) continue
+    for (const [id, h] of holders) {
+        if (activeUrls.has(h.url)) continue
         h.client.disconnect()
-        holders.delete(u)
+        holders.delete(id)
     }
-    for (const u of cooldownUntil.keys()) if (!activeUrls.has(u)) cooldownUntil.delete(u)
+    for (const id of cooldownUntil.keys()) if (!activeUrls.has(urlOfId(id))) cooldownUntil.delete(id)
 }
 
-function getHolder(url: string): Holder {
-    let h = holders.get(url)
+function getHolder(url: string, pool: Pool = 'main'): Holder {
+    const id = holderId(pool, url)
+    let h = holders.get(id)
     if (!h) {
-        h = { url, client: createClient(url), inflight: 0 }
-        holders.set(url, h)
+        h = { id, pool, url, client: createClient(url), inflight: 0 }
+        holders.set(id, h)
     }
     return h
 }
@@ -90,6 +110,7 @@ export function closeRedis(): void {
     holders.clear()
     cooldownUntil.clear()
     reconciledWith = undefined
+    clearExternalRetries()
 }
 
 /**
@@ -99,10 +120,10 @@ export function closeRedis(): void {
 function retire(h: Holder): void {
     h.client.disconnect()
     if (!isCurrent(h)) return
-    holders.delete(h.url)
-    cooldownUntil.set(h.url, Date.now() + COOLDOWN_MS)
+    holders.delete(h.id)
+    cooldownUntil.set(h.id, Date.now() + COOLDOWN_MS)
     // 쿨다운 동안 새 연결을 미리 맺어 둔다 — 쿨다운이 끝난 첫 요청이 연결 시간(원격 TLS 는 마감보다 길다)에 막히지 않게.
-    startConnect(getHolder(h.url))
+    startConnect(getHolder(h.url, h.pool))
 }
 
 function startConnect(h: Holder): void {
@@ -119,6 +140,11 @@ export function warmUp(): void {
         reconcile(config)
         if (!config.enabled) return
         for (const url of new Set(Object.values(config.redisUrls))) startConnect(getHolder(url))
+        // 외부 호출자 연결도 미리 맺는다 — 첫 요청이 연결 시간을 마감 안에서 못 맺고 기록 없이 통과하는 것을 막는다.
+        for (const entry of getExternalConfig().entries) {
+            const url = Object.prototype.hasOwnProperty.call(config.redisUrls, entry.ns) ? config.redisUrls[entry.ns] : undefined
+            if (url) startConnect(getHolder(url, 'external'))
+        }
     } catch {
         incrCounter('warmup_error')
     }
@@ -129,7 +155,7 @@ export function warmUp(): void {
  * 쿨다운을 남기지 않는다(정리된 칸을 되살리거나 새 연결을 멈추지 않게).
  */
 function isCurrent(h: Holder): boolean {
-    return holders.get(h.url) === h
+    return holders.get(h.id) === h
 }
 
 class TimeoutError extends Error {}
@@ -151,7 +177,12 @@ async function ensureReady(h: Holder, deadline: number): Promise<boolean> {
     return status() === 'ready'
 }
 
-async function run<T>(failCounter: string, ns: unknown, exec: (client: MeteringRedis) => Promise<T | null>): Promise<T | null> {
+async function run<T>(
+    failCounter: string,
+    ns: unknown,
+    exec: (client: MeteringRedis) => Promise<T | null>,
+    pool: Pool = 'main'
+): Promise<T | null> {
     try {
         // 유효한 ns 와 켜진 설정이 있을 때만 Redis 에 닿는다.
         if (!isValidNs(ns)) return null
@@ -164,15 +195,16 @@ async function run<T>(failCounter: string, ns: unknown, exec: (client: MeteringR
             incrCounter('ns_unmapped')
             return null
         }
-        if (Date.now() < (cooldownUntil.get(url) ?? 0)) {
+        const id = holderId(pool, url)
+        if (Date.now() < (cooldownUntil.get(id) ?? 0)) {
             incrCounter('cooldown_skip')
             return null
         }
         const deadline = Date.now() + DEADLINE_MS
-        const h = getHolder(url)
+        const h = getHolder(url, pool)
         if (!(await ensureReady(h, deadline))) {
             // 준비가 마감 안에 안 되면 매 요청이 기다리지 않도록 쿨다운한다(ioredis 는 뒤에서 계속 재연결한다).
-            if (isCurrent(h)) cooldownUntil.set(url, Date.now() + COOLDOWN_MS)
+            if (isCurrent(h)) cooldownUntil.set(id, Date.now() + COOLDOWN_MS)
             incrCounter(failCounter)
             return null
         }
@@ -210,12 +242,17 @@ export interface AdmitResult {
 
 /** hold 를 연다(멱등). 실패·시간초과·알 수 없는 응답은 null — 호출자는 그대로 통과시킨다. */
 export function admit(a: AdmitArgs): Promise<AdmitResult | null> {
-    return run('admit_fail', a.ns, async (client) => {
-        const { keys, argv } = admitInvocation(a)
-        const reply = await client.meterAdmit(...keys, ...argv)
-        if (!Array.isArray(reply) || !isCode(ADMIT_CODES, reply[0]) || typeof reply[1] !== 'string') return null
-        return { code: reply[0], cap: reply[1] }
-    })
+    return run(
+        'admit_fail',
+        a.ns,
+        async (client) => {
+            const { keys, argv } = admitInvocation(a)
+            const reply = await client.meterAdmit(...keys, ...argv)
+            if (!Array.isArray(reply) || !isCode(ADMIT_CODES, reply[0]) || typeof reply[1] !== 'string') return null
+            return { code: reply[0], cap: reply[1] }
+        },
+        poolOfStep(a.step)
+    )
 }
 
 export interface CallResult {
@@ -228,12 +265,17 @@ const ATTEMPT_PATTERN = /^[0-9A-Za-z-]{1,64}\.[0-9A-Za-z-]{1,64}$/
 /** LLM 호출 1번의 원가를 hold 에 더한다. 형식이 틀린 attempt 는 Redis 에 보내지 않는다. */
 export function recordCall(c: CallArgs): Promise<CallResult | null> {
     if (!ATTEMPT_PATTERN.test(c.attempt)) return Promise.resolve(null)
-    return run('call_fail', c.ns, async (client) => {
-        const { keys, argv } = callInvocation(c)
-        const reply = await client.meterCall(...keys, ...argv)
-        if (!Array.isArray(reply) || !isCode(CALL_CODES, reply[0]) || typeof reply[1] !== 'number') return null
-        return { code: reply[0], len: reply[1] }
-    })
+    return run(
+        'call_fail',
+        c.ns,
+        async (client) => {
+            const { keys, argv } = callInvocation(c)
+            const reply = await client.meterCall(...keys, ...argv)
+            if (!Array.isArray(reply) || !isCode(CALL_CODES, reply[0]) || typeof reply[1] !== 'number') return null
+            return { code: reply[0], len: reply[1] }
+        },
+        poolOfStep(c.step)
+    )
 }
 
 const sameCap = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
@@ -247,13 +289,140 @@ type ParentContext = Omit<MeteringJobContext, 'attempt' | 'nonce'>
  */
 export async function lookupChild(ns: string, step: string, cap: string): Promise<ParentContext | null> {
     if (!CAP_PATTERN.test(cap)) return null
-    const result = await run<ParentContext | typeof NO_PARENT>('lookup_fail', ns, async (client) => {
-        const [holdCap, user, date, feature, mode, cl] = await client.hmget(meterKeys(ns).hold(step), 'cap', 'u', 'd', 'f', 'mode', 'cl')
-        if (!holdCap || !sameCap(holdCap, cap) || !user || !date || !feature || cl !== 'vora') return NO_PARENT
-        if (mode !== 'CHG' && mode !== 'SYS') return NO_PARENT
-        return { v: 1 as const, client: 'vora' as const, step, user, date, feature, mode, cap, child: true, ns }
-    })
+    const result = await run<ParentContext | typeof NO_PARENT>(
+        'lookup_fail',
+        ns,
+        async (client) => {
+            const [holdCap, user, date, feature, mode, cl] = await client.hmget(
+                meterKeys(ns).hold(step),
+                'cap',
+                'u',
+                'd',
+                'f',
+                'mode',
+                'cl'
+            )
+            if (!holdCap || !sameCap(holdCap, cap) || !user || !date || !feature || !isMeterClient(cl)) return NO_PARENT
+            if (mode !== 'CHG' && mode !== 'SYS') return NO_PARENT
+            return { v: 1 as const, client: cl, step, user, date, feature, mode, cap, child: true, ns }
+        },
+        poolOfStep(step)
+    )
     if (result !== NO_PARENT) return result
     incrCounter('child_cap_mismatch')
     return null
+}
+
+async function pushOnce(ns: string, list: 'end' | 'block', event: object): Promise<boolean> {
+    const result = await run<boolean>(
+        'push_fail',
+        ns,
+        async (client) => {
+            const keys = meterKeys(ns)
+            const reply = await client.meterPush(
+                list === 'end' ? keys.bufEnd() : keys.bufBlock(),
+                JSON.stringify(event),
+                String(EVENT_LIST_MAX)
+            )
+            if (typeof reply !== 'number') return null
+            if (reply < 0) incrCounter(`ext_${list}_full`)
+            return reply >= 0
+        },
+        'external'
+    )
+    return result === true
+}
+
+// 못 넣은 이벤트를 환경마다 메모리에 잠시 쥐고 다시 보낸다. 끝남을 잃으면 그 실행은 0원이 된다.
+// 프로세스가 죽으면 잃는다(VORA 의 만료 경보가 알린다). 정산은 settled 키·알림 멱등 키로 중복에 안전하다.
+const RETRY_INTERVAL_MS = 6000
+const RETRY_MAX_PER_NS = 1000
+const RETRY_MAX_AGE_MS = 5 * 60_000
+const RETRY_FLUSH_MS = 2000
+interface PendingEvent {
+    list: 'end' | 'block'
+    event: object
+    at: number
+}
+const retryQueues = new Map<string, PendingEvent[]>()
+let retryTimer: NodeJS.Timeout | undefined
+let draining = false
+
+function clearExternalRetries(): void {
+    retryQueues.clear()
+    if (retryTimer) clearInterval(retryTimer)
+    retryTimer = undefined
+}
+
+function enqueueRetry(ns: string, list: 'end' | 'block', event: object): void {
+    const queue = retryQueues.get(ns) ?? []
+    if (queue.length >= RETRY_MAX_PER_NS) {
+        incrCounter('ext_retry_dropped')
+        return
+    }
+    queue.push({ list, event, at: Date.now() })
+    retryQueues.set(ns, queue)
+    if (!retryTimer) {
+        retryTimer = setInterval(() => void drainRetries(), RETRY_INTERVAL_MS)
+        retryTimer.unref()
+    }
+}
+
+/** 환경마다 앞에서부터 보낸다. 한 건이 실패하면 그 환경은 다음 주기로 미룬다(순서 유지, 다른 환경은 계속). */
+async function drainRetries(): Promise<void> {
+    if (draining) return
+    draining = true
+    try {
+        for (const [ns, queue] of retryQueues) {
+            while (queue.length > 0) {
+                const head = queue[0]
+                if (Date.now() - head.at > RETRY_MAX_AGE_MS) {
+                    queue.shift()
+                    incrCounter('ext_retry_dropped')
+                    continue
+                }
+                if (!(await pushOnce(ns, head.list, head.event))) break
+                queue.shift()
+            }
+            if (queue.length === 0) retryQueues.delete(ns)
+        }
+    } catch {
+        incrCounter('ext_retry_error')
+    } finally {
+        draining = false
+        if (retryQueues.size === 0 && retryTimer) {
+            clearInterval(retryTimer)
+            retryTimer = undefined
+        }
+    }
+}
+
+/** 종료할 때 남은 이벤트를 최대 2초 동안 보낸다. 던지지 않는다. */
+export async function flushExternalRetries(): Promise<void> {
+    if (retryQueues.size === 0) return
+    let timer: NodeJS.Timeout | undefined
+    const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, RETRY_FLUSH_MS)
+    })
+    try {
+        await Promise.race([drainRetries(), deadline])
+    } finally {
+        if (timer) clearTimeout(timer)
+    }
+}
+
+/**
+ * 외부 호출자의 끝남(`buf:end`)·막힘(`buf:block`) 이벤트를 목록 끝에 넣는다. 넣었으면 true.
+ * 실패·시간초과·목록 가득 참은 false(호출자는 응답을 바꾸지 않는다) — 켜진 환경이면 메모리 큐에 넣어 다시 보낸다.
+ * 외부 호출자 전용 연결을 쓴다.
+ */
+export async function pushExternalEvent(ns: string, list: 'end' | 'block', event: object): Promise<boolean> {
+    if (await pushOnce(ns, list, event)) return true
+    try {
+        const config = getConfig()
+        if (config.enabled && isValidNs(ns) && Object.prototype.hasOwnProperty.call(config.redisUrls, ns)) enqueueRetry(ns, list, event)
+    } catch {
+        incrCounter('ext_retry_error')
+    }
+    return false
 }

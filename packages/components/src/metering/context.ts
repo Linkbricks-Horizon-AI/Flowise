@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from 'async_hooks'
 import { randomBytes } from 'crypto'
+import type { ExternalCallerName, MeterClient } from './external'
 
 /** web → worker 로 job 데이터의 최상위 `metering` 칸에 실리는 문맥(평범한 JSON). `ns` 는 요청 시점의 헤더 `k` 로, 끝까지 같은 값을 쓴다. */
 export interface MeteringJobContext {
     v: 1
-    client: 'vora'
+    client: MeterClient
     step: string
     attempt: string
     nonce?: string
@@ -15,6 +16,8 @@ export interface MeteringJobContext {
     cap: string
     child: boolean
     ns: string
+    /** 외부 호출자(n8n 등)가 연 최상위 실행이면 호출자와 chatflow id. 있으면 끝날 때 `buf:end` 이벤트를 낸다. */
+    external?: { caller: ExternalCallerName; chatflowId: string }
 }
 
 /**

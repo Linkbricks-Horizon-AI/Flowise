@@ -141,6 +141,8 @@ export default class Worker extends BaseCommand {
             // budget remains the deployment safety net.
             await Promise.all([predictionWorker.close(false), upsertWorker.close(false), scheduleWorker.close(false)])
             await queueManager.close()
+            // 끝난 job 이 못 넣은 미터링 이벤트를 마지막으로 한 번 더 보낸다(최대 2초, 던지지 않음).
+            await metering.flushExternalRetries()
         } catch (error) {
             logger.error('There was an error shutting down Flowise Worker...', error)
             await this.failExit()
