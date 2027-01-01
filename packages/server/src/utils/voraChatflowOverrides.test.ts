@@ -1,4 +1,4 @@
-import { getAPIOverrideConfig, replaceInputsWithConfig, resolveVariables } from './index'
+import { getAPIOverrideConfig, getGlobalVariable, replaceInputsWithConfig, resolveVariables } from './index'
 
 jest.mock('flowise-components', () => ({}))
 jest.mock('./logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }))
@@ -12,6 +12,48 @@ const node = (id: string, label = 'Vora Chatflow Tool') =>
     } as any)
 
 describe('Vora uses existing API override permissions and workflow-local IDs', () => {
+    it('requires an own name and boolean permission in both variable resolution paths', async () => {
+        const vars = { locale: 'ko' }
+        for (const grant of [
+            Object.assign(Object.create({ enabled: true }), { name: 'locale' }),
+            Object.assign(Object.create({ name: 'locale' }), { enabled: true }),
+            { name: 'locale', enabled: 'false' }
+        ]) {
+            expect(await getGlobalVariable({ vars }, [], [grant])).toEqual({})
+            expect(replaceInputsWithConfig(node('VoraChatflowTool_0'), { vars }, {}, [grant]).inputs!.vars).toEqual({})
+        }
+        const grants = [{ name: 'locale', enabled: true }]
+        expect(await getGlobalVariable(Object.create({ vars }), [], grants)).toEqual({})
+        expect(await getGlobalVariable({ vars }, [], grants)).toEqual(vars)
+    })
+
+    it('requires an explicit grant for direct object overrides and preserves valid merges', () => {
+        const config = { settings: { locale: 'ko' } }
+        const target = { ...node('VoraChatflowTool_0'), inputs: { settings: { limit: 3 } } }
+        expect(replaceInputsWithConfig(target, config, {}, []).inputs!.settings).toEqual({ limit: 3 })
+        const grants = { 'Vora Chatflow Tool': [{ name: 'settings', enabled: true }] } as any
+        expect(replaceInputsWithConfig(target, config, grants, []).inputs!.settings).toEqual({ limit: 3, locale: 'ko' })
+    })
+
+    it('ignores inherited overrides, variable values and permissions', () => {
+        const overrides = Object.assign(Object.create({ toolEnabled: false }), { vars: Object.create({ user_id: 'other' }) })
+        const grants = { 'Vora Chatflow Tool': [{ name: 'toolEnabled', enabled: true }] } as any
+        const result = replaceInputsWithConfig(node('VoraChatflowTool_0'), overrides, grants, [
+            { id: 'user_id', name: 'user_id', type: 'static', enabled: true }
+        ])
+        expect(result.inputs).toEqual({ toolEnabled: true, vars: {} })
+        const denied = replaceInputsWithConfig(node('VoraChatflowTool_1'), { toolEnabled: false }, Object.create(grants), [])
+        expect(denied.inputs!.toolEnabled).toBe(true)
+    })
+
+    it('filters variables separately for each node without mutating the supplied config', () => {
+        const request = Object.freeze({ vars: { first: 'one', second: 'two' } })
+        const read = (name: string) =>
+            replaceInputsWithConfig(node('VoraChatflowTool_0'), request, {}, [{ id: name, name, type: 'static', enabled: true }])
+        expect(read('first').inputs!.vars).toEqual({ first: 'one' })
+        expect(read('second').inputs!.vars).toEqual({ second: 'two' })
+    })
+
     it('applies only allowed request variables to the Vora node', () => {
         const request = { vars: { user_id: 'user-A', tool_usage: '{"stable_tool_code":0}', other: 'private' } }
         const result = replaceInputsWithConfig(node('VoraChatflowTool_0'), request, {}, [

@@ -2,9 +2,11 @@ import * as Server from '../index'
 import * as DataSource from '../DataSource'
 import logger from '../utils/logger'
 import { BaseCommand } from './base'
+import { protectObjectPrototype } from '../utils/predictionSafety'
 
 export default class Start extends BaseCommand {
     async run(): Promise<void> {
+        protectObjectPrototype()
         logger.info('Starting Flowise...')
         await DataSource.init()
         await Server.start()

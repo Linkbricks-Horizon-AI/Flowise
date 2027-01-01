@@ -13,6 +13,20 @@ export class AbortControllerPool {
     private scopeIndex: Record<string, Set<string>> = {}
     /** per-execution id → its chat-scope key, so remove() is O(1) instead of scanning every scope. */
     private idToScopeKey: Record<string, string> = {}
+    // Abort events are broadcast even while a job is between workers.
+    private recentQueueAborts = new Map<string, number>()
+
+    rememberQueueAbort(id: string, at: number) {
+        if (!id || !Number.isFinite(at)) return
+        this.recentQueueAborts.delete(id)
+        this.recentQueueAborts.set(id, at)
+        if (this.recentQueueAborts.size > 4096) this.recentQueueAborts.delete(this.recentQueueAborts.keys().next().value!)
+    }
+
+    wasAbortedDuringHandoff(id: string, scope: string, enqueuedAt: number): boolean {
+        const cutoff = Math.max(enqueuedAt, Date.now() - 60_000)
+        return [id, scope].some((key) => (this.recentQueueAborts.get(key) ?? 0) >= cutoff)
+    }
 
     /**
      * Add to the pool.

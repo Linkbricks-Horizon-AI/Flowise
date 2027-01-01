@@ -5,6 +5,7 @@
 import path from 'path'
 import fs from 'fs'
 import logger from './logger'
+import { isReservedInputKey } from './predictionSafety'
 import { v4 as uuidv4 } from 'uuid'
 import {
     IChatFlow,
@@ -875,6 +876,12 @@ export const clearSessionMemory = async (
     }
 }
 
+function hasOverrideGrant(grants: ICommonObject[], name: string): boolean {
+    if (!Array.isArray(grants) || isReservedInputKey(name)) return false
+    const grant = grants.find((entry) => entry && Object.prototype.hasOwnProperty.call(entry, 'name') && entry.name === name)
+    return !!grant && Object.prototype.hasOwnProperty.call(grant, 'enabled') && grant.enabled === true
+}
+
 export const getGlobalVariable = async (
     overrideConfig?: ICommonObject,
     availableVariables: IVariable[] = [],
@@ -882,13 +889,9 @@ export const getGlobalVariable = async (
 ) => {
     // override variables defined in overrideConfig
     // nodeData.inputs.vars is an Object, check each property and override the variable
-    if (overrideConfig?.vars && variableOverrides) {
-        for (const propertyName of Object.getOwnPropertyNames(overrideConfig.vars)) {
-            // Check if this variable is enabled for override
-            const override = variableOverrides.find((v) => v.name === propertyName)
-            if (!override?.enabled) {
-                continue // Skip this variable if it's not enabled for override
-            }
+    if (overrideConfig && Object.prototype.hasOwnProperty.call(overrideConfig, 'vars') && overrideConfig.vars) {
+        for (const propertyName of Object.keys(overrideConfig.vars)) {
+            if (!hasOverrideGrant(variableOverrides, propertyName)) continue
 
             const foundVar = availableVariables.find((v) => v.name === propertyName)
             if (foundVar) {
@@ -1172,13 +1175,13 @@ export const replaceInputsWithConfig = (
     const types = 'inputs'
 
     const isParameterEnabled = (nodeType: string, paramName: string): boolean => {
-        if (!nodeOverrides[nodeType]) return false
-        const parameter = nodeOverrides[nodeType].find((param: any) => param.name === paramName)
-        return parameter?.enabled ?? false
+        return Object.prototype.hasOwnProperty.call(nodeOverrides, nodeType) && hasOverrideGrant(nodeOverrides[nodeType], paramName)
     }
 
     const getParamValues = (inputsObj: ICommonObject) => {
-        for (const config in overrideConfig) {
+        for (const config of Object.keys(overrideConfig ?? {})) {
+            if (isReservedInputKey(config)) continue
+            let overrideConfigValue = overrideConfig[config]
             /**
              * Several conditions:
              * 1. If config is 'analytics', always allow it
@@ -1197,63 +1200,59 @@ export const replaceInputsWithConfig = (
             if (config === 'analytics') {
                 // pass
             } else if (config === 'vars') {
-                if (typeof overrideConfig[config] === 'object') {
+                if (overrideConfigValue && typeof overrideConfigValue === 'object') {
                     const filteredVars: ICommonObject = {}
 
-                    const vars = overrideConfig[config]
-                    for (const variable in vars) {
-                        const override = variableOverrides.find((v) => v.name === variable)
-                        if (!override?.enabled) {
-                            continue // Skip this variable if it's not enabled for override
-                        }
+                    const vars = overrideConfigValue
+                    for (const variable of Object.keys(vars)) {
+                        if (!hasOverrideGrant(variableOverrides, variable)) continue
                         filteredVars[variable] = vars[variable]
                     }
-                    overrideConfig[config] = filteredVars
+                    overrideConfigValue = filteredVars
                 }
-            } else if (Array.isArray(overrideConfig[config])) {
+            } else if (Array.isArray(overrideConfigValue)) {
                 // Handle arrays as direct parameter values
                 if (isParameterEnabled(flowNodeData.label, config)) {
                     // If existing value is also an array, concatenate; otherwise replace
                     const existingValue = inputsObj[config]
                     if (Array.isArray(existingValue)) {
-                        inputsObj[config] = [...new Set([...existingValue, ...overrideConfig[config]])]
+                        inputsObj[config] = [...new Set([...existingValue, ...overrideConfigValue])]
                     } else {
-                        inputsObj[config] = overrideConfig[config]
+                        inputsObj[config] = overrideConfigValue
                     }
                 }
                 continue
-            } else if (overrideConfig[config] && typeof overrideConfig[config] === 'object') {
-                const nodeIds = Object.keys(overrideConfig[config])
+            } else if (overrideConfigValue && typeof overrideConfigValue === 'object') {
+                // A direct object value requires the same grant as a node-specific value.
+                if (!isParameterEnabled(flowNodeData.label, config)) continue
+                const nodeIds = Object.keys(overrideConfigValue)
                 if (nodeIds.includes(flowNodeData.id)) {
-                    // Check if this parameter is enabled
-                    if (isParameterEnabled(flowNodeData.label, config)) {
-                        const existingValue = inputsObj[config]
-                        const overrideValue = overrideConfig[config][flowNodeData.id]
+                    const existingValue = inputsObj[config]
+                    const overrideValue = overrideConfigValue[flowNodeData.id]
 
-                        // Merge objects instead of completely overriding
-                        if (
-                            typeof existingValue === 'object' &&
-                            typeof overrideValue === 'object' &&
-                            !Array.isArray(existingValue) &&
-                            !Array.isArray(overrideValue) &&
-                            existingValue !== null &&
-                            overrideValue !== null
-                        ) {
-                            inputsObj[config] = Object.assign({}, existingValue, overrideValue)
-                        } else if (typeof existingValue === 'string' && existingValue.startsWith('{') && existingValue.endsWith('}')) {
-                            try {
-                                const parsedExisting = JSON.parse(existingValue)
-                                if (typeof overrideValue === 'object' && !Array.isArray(overrideValue)) {
-                                    inputsObj[config] = Object.assign({}, parsedExisting, overrideValue)
-                                } else {
-                                    inputsObj[config] = overrideValue
-                                }
-                            } catch (e) {
+                    // Merge objects instead of completely overriding
+                    if (
+                        typeof existingValue === 'object' &&
+                        typeof overrideValue === 'object' &&
+                        !Array.isArray(existingValue) &&
+                        !Array.isArray(overrideValue) &&
+                        existingValue !== null &&
+                        overrideValue !== null
+                    ) {
+                        inputsObj[config] = { ...existingValue, ...overrideValue }
+                    } else if (typeof existingValue === 'string' && existingValue.startsWith('{') && existingValue.endsWith('}')) {
+                        try {
+                            const parsedExisting = JSON.parse(existingValue)
+                            if (typeof overrideValue === 'object' && !Array.isArray(overrideValue)) {
+                                inputsObj[config] = { ...parsedExisting, ...overrideValue }
+                            } else {
                                 inputsObj[config] = overrideValue
                             }
-                        } else {
+                        } catch (e) {
                             inputsObj[config] = overrideValue
                         }
+                    } else {
+                        inputsObj[config] = overrideValue
                     }
                     continue
                 } else if (nodeIds.some((nodeId) => nodeId.includes(flowNodeData.name))) {
@@ -1272,7 +1271,6 @@ export const replaceInputsWithConfig = (
             }
 
             let paramValue = inputsObj[config]
-            const overrideConfigValue = overrideConfig[config]
             // Apply any explicitly-provided override value, including falsy-but-defined ones
             // (e.g. boolean false to disable a tool via `toolEnabled`, number 0, empty string).
             // A plain truthy check here would silently drop `false`/`0`/`''` and keep the node
@@ -1291,7 +1289,7 @@ export const replaceInputsWithConfig = (
                             case 'string':
                                 if (paramValue.startsWith('{') && paramValue.endsWith('}')) {
                                     try {
-                                        paramValue = Object.assign({}, JSON.parse(paramValue), overrideConfigValue)
+                                        paramValue = { ...JSON.parse(paramValue), ...overrideConfigValue }
                                         break
                                     } catch (e) {
                                         // ignore
@@ -1302,7 +1300,7 @@ export const replaceInputsWithConfig = (
                             case 'object':
                                 // Make sure we're not dealing with arrays here
                                 if (!Array.isArray(paramValue)) {
-                                    paramValue = Object.assign({}, paramValue, overrideConfigValue)
+                                    paramValue = { ...paramValue, ...overrideConfigValue }
                                 } else {
                                     paramValue = overrideConfigValue
                                 }
@@ -2083,12 +2081,11 @@ export const aMonthAgo = () => {
 export const getAPIOverrideConfig = (chatflow: IChatFlow) => {
     try {
         const apiConfig = chatflow.apiConfig ? JSON.parse(chatflow.apiConfig) : {}
-        const nodeOverrides: INodeOverrides =
-            apiConfig.overrideConfig && apiConfig.overrideConfig.nodes ? apiConfig.overrideConfig.nodes : {}
+        const config = Object.prototype.hasOwnProperty.call(apiConfig, 'overrideConfig') ? apiConfig.overrideConfig : null
+        const nodeOverrides: INodeOverrides = config && Object.prototype.hasOwnProperty.call(config, 'nodes') ? config.nodes ?? {} : {}
         const variableOverrides: IVariableOverride[] =
-            apiConfig.overrideConfig && apiConfig.overrideConfig.variables ? apiConfig.overrideConfig.variables : []
-        const apiOverrideStatus: boolean =
-            apiConfig.overrideConfig && apiConfig.overrideConfig.status ? apiConfig.overrideConfig.status : false
+            config && Object.prototype.hasOwnProperty.call(config, 'variables') && Array.isArray(config.variables) ? config.variables : []
+        const apiOverrideStatus: boolean = !!config && Object.prototype.hasOwnProperty.call(config, 'status') && config.status === true
 
         return { nodeOverrides, variableOverrides, apiOverrideStatus }
     } catch (error) {

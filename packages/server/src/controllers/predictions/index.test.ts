@@ -102,6 +102,16 @@ describe('createPrediction ChatFlow reuse', () => {
         mockGetChatflowById.mockResolvedValue(chatflow)
     })
 
+    it('rejects reserved input keys before a database lookup or a streaming response', async () => {
+        const next = jest.fn()
+        const request = makeRequest({ question: 'hello', streaming: true, overrideConfig: { vars: { constructor: 'invalid' } } })
+        await predictionsController.createPrediction(request, makeResponse(), next)
+        expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }))
+        expect(mockGetChatflowById).not.toHaveBeenCalled()
+        expect(mockSseStreamer.addExternalClient).not.toHaveBeenCalled()
+        expect(mockBuildChatflow).not.toHaveBeenCalled()
+    })
+
     it('reuses the origin-validated ChatFlow for streaming checks and execution without changing overrides', async () => {
         const overrideConfig = {
             sessionId: 'session-1',

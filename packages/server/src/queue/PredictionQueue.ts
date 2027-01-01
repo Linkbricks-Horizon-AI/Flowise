@@ -7,7 +7,8 @@ import { CachePool } from '../CachePool'
 import { RedisEventPublisher } from './RedisEventPublisher'
 import { AbortControllerPool } from '../AbortControllerPool'
 import { BaseQueue } from './BaseQueue'
-import { RedisOptions } from 'bullmq'
+import { Job, RedisOptions } from 'bullmq'
+import { PredictionWorkerFault, transferPrediction } from './predictionFailover'
 import { UsageCacheManager } from '../UsageCacheManager'
 import logger from '../utils/logger'
 import { generateAgentflowv2 as generateAgentflowv2_json } from 'flowise-components'
@@ -63,7 +64,7 @@ export class PredictionQueue extends BaseQueue {
         return this.queue
     }
 
-    async processJob(data: IExecuteFlowParams | IGenerateAgentflowv2Params) {
+    async processJob(data: IExecuteFlowParams | IGenerateAgentflowv2Params, job?: Pick<Job, 'id' | 'attemptsStarted' | 'timestamp'>) {
         if (this.redisPublisher) {
             await this.redisPublisher.connect()
         }
@@ -111,13 +112,28 @@ export class PredictionQueue extends BaseQueue {
             // jobs (no relayExecutionId) register under the chat-scope key directly, as before.
             const chatScopeAbortId = `${data.chatflow.id}_${data.chatId}`
             abortControllerId = data.relayExecutionId ?? chatScopeAbortId
+            if (
+                job &&
+                job.attemptsStarted > 1 &&
+                this.abortControllerPool.wasAbortedDuringHandoff(abortControllerId, chatScopeAbortId, job.timestamp)
+            ) {
+                throw new Error('Prediction aborted during worker handoff')
+            }
             const signal = new AbortController()
             this.abortControllerPool.add(abortControllerId, signal, data.relayExecutionId ? chatScopeAbortId : undefined)
             data.signal = signal
         }
 
         try {
+            if (Object.prototype.propertyIsEnumerable.call(Object.prototype, 'overrideConfig')) {
+                throw new PredictionWorkerFault('Unexpected inherited prediction configuration')
+            }
             return await withMetering(data, () => executeFlow(data))
+        } catch (error) {
+            if (error instanceof PredictionWorkerFault && job?.attemptsStarted === 1 && !data.signal?.signal.aborted) {
+                transferPrediction(this.getWorker(), job.id)
+            }
+            throw error
         } finally {
             // Release the AbortController for this job on success, error, or abort. Without this the
             // long-lived worker accumulates one entry per completed job (abort() only fires on an

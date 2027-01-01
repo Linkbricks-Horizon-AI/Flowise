@@ -13,6 +13,7 @@ import { MODE } from '../../Interface'
 import chatMessagesService from '../../services/chat-messages'
 import { resolveTransportKey } from '../../utils/relayConfig'
 import { finalizeSseResponse } from '../../queue/finalizeSseResponse'
+import { assertSafePredictionKeys } from '../../utils/predictionSafety'
 
 // Send input message and get prediction result (External)
 const createPrediction = async (req: Request, res: Response, next: NextFunction) => {
@@ -29,6 +30,7 @@ const createPrediction = async (req: Request, res: Response, next: NextFunction)
                 `Error: predictionsController.createPrediction - body not provided!`
             )
         }
+        assertSafePredictionKeys(req.body)
         const workspaceId = req.user?.activeWorkspaceId
 
         const chatflow = await chatflowsService.getChatflowById(req.params.id, workspaceId)

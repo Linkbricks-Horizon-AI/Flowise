@@ -1,4 +1,4 @@
-import { Queue, Worker, Job, QueueEvents, RedisOptions, KeepJobs } from 'bullmq'
+import { Queue, Worker, Job, QueueEvents, RedisOptions, KeepJobs, RateLimitError } from 'bullmq'
 import { v4 as uuidv4 } from 'uuid'
 import logger from '../utils/logger'
 
@@ -102,7 +102,7 @@ export abstract class BaseQueue {
         }
     }
 
-    abstract processJob(data: any): Promise<any>
+    abstract processJob(data: any, job?: Pick<Job, 'id' | 'attemptsStarted' | 'timestamp'>): Promise<any>
 
     abstract getQueueName(): string
 
@@ -142,13 +142,15 @@ export abstract class BaseQueue {
                     const start = new Date().getTime()
                     logger.info(`[BaseQueue] Processing job ${job.id} in ${this.queue.name} at ${new Date().toISOString()}`)
                     try {
-                        const result = await this.processJob(job.data)
+                        const result = await this.processJob(job.data, job)
                         const end = new Date().getTime()
                         logger.info(
                             `[BaseQueue] Completed job ${job.id} in ${this.queue.name} at ${new Date().toISOString()} (${end - start}ms)`
                         )
                         return result
                     } catch (error) {
+                        // BullMQ moves this job back to wait without a terminal failure event.
+                        if (error instanceof RateLimitError) throw error
                         const end = new Date().getTime()
                         logger.error(
                             `[BaseQueue] Job ${job.id} failed in ${this.queue.name} at ${new Date().toISOString()} (${

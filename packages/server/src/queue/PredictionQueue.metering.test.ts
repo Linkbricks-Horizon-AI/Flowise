@@ -7,6 +7,7 @@ jest.mock('./BaseQueue', () => ({ BaseQueue: class {} }))
 jest.mock('./RedisEventPublisher', () => ({
     RedisEventPublisher: class {
         connect = jest.fn()
+        withChannel = jest.fn(() => this)
     }
 }))
 jest.mock('../utils/logger', () => ({
@@ -20,6 +21,10 @@ const mockExecuteFlow = jest.fn()
 jest.mock('../utils/buildChatflow', () => ({ executeFlow: (...a: any[]) => mockExecuteFlow(...a) }))
 
 import { PredictionQueue } from './PredictionQueue'
+import { AbortControllerPool } from '../AbortControllerPool'
+import { RateLimitError } from 'bullmq'
+import { EntityPropertyNotFoundError } from 'typeorm/error/EntityPropertyNotFoundError'
+import { checkHistoryFailure, PredictionWorkerFault } from './predictionFailover'
 
 const NS = 'm:stg'
 const metering = {
@@ -38,6 +43,81 @@ const metering = {
 const saved = { ...process.env }
 const makeQueue = () => new PredictionQueue('prediction', {} as any, { componentNodes: {}, abortControllerPool: undefined } as any)
 const flowData = (extra: object = {}) => ({ chatflow: { id: 'cf' }, chatId: 'c1', ...extra } as any)
+
+describe('prediction handoff before execution', () => {
+    const job = { id: 'one', attemptsStarted: 1, timestamp: Date.now() }
+    const credentialError = () => new EntityPropertyNotFoundError('overrideConfig', { targetName: 'Credential' } as any)
+    const setup = () => {
+        const queue = makeQueue()
+        const worker = {
+            pause: jest.fn().mockResolvedValue(undefined),
+            resume: jest.fn(),
+            isPaused: jest.fn().mockReturnValue(false),
+            isRunning: jest.fn().mockReturnValue(false)
+        }
+        queue.getWorker = () => worker as any
+        return { queue, worker }
+    }
+
+    it('hands the same job back to BullMQ once and only pauses the local worker', async () => {
+        jest.useFakeTimers()
+        try {
+            const { queue, worker } = setup()
+            mockExecuteFlow.mockImplementationOnce(() => checkHistoryFailure(credentialError()))
+            await expect(queue.processJob(flowData(), job)).rejects.toBeInstanceOf(RateLimitError)
+            expect(worker.pause).toHaveBeenCalledTimes(1)
+            worker.isPaused.mockReturnValue(true)
+            worker.isRunning.mockReturnValueOnce(true)
+            await jest.advanceTimersByTimeAsync(10_000)
+            expect(worker.resume).not.toHaveBeenCalled()
+            worker.resume.mockImplementationOnce(() => {
+                throw new Error('temporarily unavailable')
+            })
+            await jest.advanceTimersByTimeAsync(10_000)
+            expect(worker.resume).toHaveBeenCalledTimes(1)
+            worker.resume.mockClear().mockImplementationOnce(() => worker.isPaused.mockReturnValue(false))
+            await jest.advanceTimersByTimeAsync(10_000)
+            expect(worker.resume).toHaveBeenCalledTimes(1)
+        } finally {
+            jest.useRealTimers()
+        }
+    })
+
+    it('honors a broadcast abort received between workers without cancelling a later request or a sibling', async () => {
+        const pool = new AbortControllerPool()
+        const queue = new PredictionQueue('prediction', {} as any, { componentNodes: {}, abortControllerPool: pool } as any)
+        const retry = { ...job, attemptsStarted: 2, timestamp: Date.now() - 100 }
+        pool.rememberQueueAbort('relay-a', retry.timestamp + 50)
+        await expect(queue.processJob(flowData({ relayExecutionId: 'relay-a' }), retry)).rejects.toThrow('aborted during worker handoff')
+        expect(mockExecuteFlow).not.toHaveBeenCalled()
+        expect(pool.wasAbortedDuringHandoff('relay-b', 'cf_c1', retry.timestamp)).toBe(false)
+        pool.rememberQueueAbort('cf_c1', retry.timestamp + 50)
+        expect(pool.wasAbortedDuringHandoff('relay-b', 'cf_c1', retry.timestamp)).toBe(true)
+        expect(pool.wasAbortedDuringHandoff('relay-b', 'cf_c1', retry.timestamp + 100)).toBe(false)
+    })
+
+    it('keeps a second failure terminal and never requeues a cancelled job', async () => {
+        const { queue, worker } = setup()
+        const controller = new AbortController()
+        controller.abort()
+        const fault = new PredictionWorkerFault('local')
+        mockExecuteFlow.mockRejectedValueOnce(fault).mockRejectedValueOnce(fault)
+        await expect(queue.processJob(flowData(), { ...job, attemptsStarted: 2 })).rejects.toBe(fault)
+        await expect(queue.processJob(flowData({ signal: controller }), job)).rejects.toBe(fault)
+        expect(worker.pause).not.toHaveBeenCalled()
+    })
+
+    it('does not replay failures after initial history, provider text, or unrelated configuration errors', async () => {
+        const { queue, worker } = setup()
+        const error = credentialError()
+        mockExecuteFlow.mockRejectedValueOnce(error)
+        await expect(queue.processJob(flowData(), job)).rejects.toBe(error)
+        expect(worker.pause).not.toHaveBeenCalled()
+        for (const other of [new Error(error.message), new EntityPropertyNotFoundError('other', { targetName: 'Credential' } as any)]) {
+            expect(() => checkHistoryFailure(other)).toThrow(other)
+        }
+    })
+})
 
 beforeEach(() => {
     jest.clearAllMocks()

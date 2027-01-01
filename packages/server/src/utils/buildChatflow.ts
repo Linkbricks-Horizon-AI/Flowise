@@ -1,6 +1,8 @@
 import { Request } from 'express'
 import { getMemoryAdmission, memoryRunOptions } from '../services/intelligent-memory/runtime'
 import { decisionToolsRunOptions } from '../services/decision-tools'
+import { assertSafePredictionKeys } from './predictionSafety'
+import { checkHistoryFailure } from '../queue/predictionFailover'
 import * as path from 'path'
 import { DataSource } from 'typeorm'
 import { v4 as uuidv4 } from 'uuid'
@@ -330,6 +332,8 @@ export const executeFlow = async ({
     subscriptionId,
     productId
 }: IExecuteFlowParams) => {
+    // Queue jobs and internal calls can arrive without the external controller.
+    assertSafePredictionKeys(incomingInput)
     // Ensure incomingInput has all required properties with default values
     incomingInput = {
         history: [],
@@ -482,6 +486,7 @@ export const executeFlow = async ({
         }
         if (overrideConfig.vars && typeof overrideConfig.vars === 'string') {
             overrideConfig.vars = JSON.parse(overrideConfig.vars)
+            assertSafePredictionKeys(overrideConfig.vars)
         }
         incomingInput = {
             ...incomingInput,
@@ -563,6 +568,10 @@ export const executeFlow = async ({
         chatId,
         isInternal,
         isAgentFlow
+    }).catch((error) => {
+        // File storage and transcription can already have side effects at this point.
+        if (files?.length || uploads?.length) throw error
+        return checkHistoryFailure(error)
     })
 
     /*** Get API Config ***/

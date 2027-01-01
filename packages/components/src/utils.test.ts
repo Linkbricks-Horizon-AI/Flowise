@@ -1,10 +1,36 @@
 import {
+    getCredentialData,
     removeInvalidImageMarkdown,
     convertRequireToImport,
     COMMONJS_REQUIRE_REGEX,
     IMPORT_EXTRACTION_REGEX,
     executeJavaScriptCode
 } from './utils'
+
+describe('credential lookup isolation', () => {
+    const findOneBy = jest.fn().mockResolvedValue(null)
+    const options = { appDataSource: { getRepository: () => ({ findOneBy }) }, databaseEntities: { Credential: class {} } }
+
+    beforeEach(() => {
+        findOneBy.mockClear()
+    })
+
+    it('uses a fresh, prototype-free ID condition for each lookup', async () => {
+        await getCredentialData('first', options)
+        await getCredentialData('second', options)
+        expect(findOneBy.mock.calls.map(([where]) => where.id)).toEqual(['first', 'second'])
+        for (const [where] of findOneBy.mock.calls) {
+            expect(Object.keys(where)).toEqual(['id'])
+            expect(Object.getPrototypeOf(where)).toBeNull()
+        }
+    })
+
+    it('keeps optional credentials optional and refuses structured identifiers', async () => {
+        await expect(getCredentialData('', options)).resolves.toEqual({})
+        await expect(getCredentialData({} as any, options)).rejects.toThrow('Invalid credential identifier')
+        expect(findOneBy).not.toHaveBeenCalled()
+    })
+})
 
 describe('removeInvalidImageMarkdown', () => {
     describe('strips non-http/https image markdown', () => {

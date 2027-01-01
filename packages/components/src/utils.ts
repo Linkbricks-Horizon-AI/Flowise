@@ -660,9 +660,12 @@ export const getCredentialData = async (selectedCredentialId: string, options: I
             return {}
         }
 
-        const credential = await appDataSource.getRepository(databaseEntities['Credential']).findOneBy({
-            id: selectedCredentialId
-        })
+        if (typeof selectedCredentialId !== 'string') throw new Error('Invalid credential identifier')
+        // TypeORM enumerates the lookup conditions. Only the explicit ID should
+        // participate, even when another library has extended Object.prototype.
+        const where = Object.create(null) as { id: string }
+        where.id = selectedCredentialId
+        const credential = await appDataSource.getRepository(databaseEntities['Credential']).findOneBy(where)
 
         if (!credential) return {}
 
@@ -671,6 +674,8 @@ export const getCredentialData = async (selectedCredentialId: string, options: I
 
         return decryptedCredentialData
     } catch (e) {
+        // Preserve the original driver error for the worker's pre-execution check.
+        if (e instanceof Error && e.name === 'EntityPropertyNotFoundError') throw e
         throw new Error(e)
     }
 }

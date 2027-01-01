@@ -12,6 +12,7 @@ import { IdentityManager } from '../IdentityManager'
 import { getWorkerConcurrency } from '../queue/workerConcurrency'
 import { metering } from 'flowise-components'
 import { startMeteringCounterLog } from '../metering/register'
+import { protectObjectPrototype } from '../utils/predictionSafety'
 
 interface CustomListener extends QueueEventsListener {
     abort: (args: { id: string }, id: string) => void
@@ -23,6 +24,7 @@ export default class Worker extends BaseCommand {
     scheduleWorkerId: string
 
     async run(): Promise<void> {
+        protectObjectPrototype()
         logger.info('Starting Flowise Worker...')
 
         const { appDataSource, telemetry, componentNodes, cachePool, abortControllerPool, usageCacheManager, identityManager } =
@@ -51,7 +53,8 @@ export default class Worker extends BaseCommand {
 
         const queueEvents = predictionQueue.getQueueEvents()
 
-        queueEvents.on<CustomListener>('abort', async ({ id }: { id: string }) => {
+        queueEvents.on<CustomListener>('abort', async ({ id }: { id: string }, eventId: string) => {
+            abortControllerPool.rememberQueueAbort(id, Number(eventId?.split('-')[0]))
             // Two id namespaces, non-overlapping: a per-execution relayExecutionId (uuid) → exact abort,
             // or a chat-scope key `${chatflowid}_${chatId}` from the public abort API → abort every
             // execution indexed under that scope. Trying both is always safe: abort(id) no-ops for a
