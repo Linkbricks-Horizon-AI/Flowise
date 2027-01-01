@@ -16,7 +16,7 @@ import { getRunningExpressApp } from '../../utils/getRunningExpressApp'
 import { getPageAndLimitParams } from '../../utils/pagination'
 import { checkUsageLimit } from '../../utils/quotaUsage'
 import { RateLimiterManager } from '../../utils/rateLimit'
-import { sanitizeFlowDataForPublicEndpoint } from '../../utils/sanitizeFlowData'
+import { sanitizeChatflowForPublicEndpoint } from '../../utils/sanitizeFlowData'
 import { stripProtectedFields } from '../../utils/stripProtectedFields'
 
 const checkIfChatflowIsValidForStreaming = async (req: Request, res: Response, next: NextFunction) => {
@@ -263,8 +263,7 @@ const getSinglePublicChatflow = async (req: Request, res: Response, next: NextFu
         }
         const chatflow = await chatflowsService.getChatflowById(req.params.id)
         if (!chatflow) return res.status(StatusCodes.NOT_FOUND).json({ message: 'Chatflow not found' })
-        if (chatflow.isPublic)
-            return res.status(StatusCodes.OK).json({ ...chatflow, flowData: sanitizeFlowDataForPublicEndpoint(chatflow.flowData) })
+        if (chatflow.isPublic) return res.status(StatusCodes.OK).json(sanitizeChatflowForPublicEndpoint(chatflow))
         if (!req.user) return res.status(StatusCodes.UNAUTHORIZED).json({ message: GeneralErrorMessage.UNAUTHORIZED })
         queryRunner = getRunningExpressApp().AppDataSource.createQueryRunner()
         const workspaceUserService = new WorkspaceUserService()

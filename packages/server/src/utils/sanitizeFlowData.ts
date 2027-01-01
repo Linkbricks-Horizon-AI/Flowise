@@ -1,5 +1,6 @@
 import { INodeParams } from 'flowise-components'
-import { IReactFlowObject } from '../Interface'
+import { omit } from 'lodash'
+import { IChatFlow, IReactFlowObject } from '../Interface'
 
 const SENSITIVE_HEADER_KEYS = new Set(['authorization', 'x-api-key', 'x-auth-token', 'cookie'])
 
@@ -67,3 +68,9 @@ export const sanitizeFlowDataForPublicEndpoint = (flowDataString: string): strin
         return JSON.stringify({ nodes: [], edges: [] })
     }
 }
+
+/** Removes server-side settings that hold credential IDs or tokens. `apikeyid` stays: the public chatbot page reads it. */
+export const sanitizeChatflowForPublicEndpoint = (chatflow: IChatFlow) => ({
+    ...omit(chatflow, ['textToSpeech', 'speechToText', 'analytic', 'followUpPrompts', 'mcpServerConfig']),
+    flowData: sanitizeFlowDataForPublicEndpoint(chatflow.flowData)
+})

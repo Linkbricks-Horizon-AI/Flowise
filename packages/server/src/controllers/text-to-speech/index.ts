@@ -3,6 +3,7 @@ import { convertTextToSpeechStream } from 'flowise-components'
 import { StatusCodes } from 'http-status-codes'
 import { InternalFlowiseError } from '../../errors/internalFlowiseError'
 import chatflowsService from '../../services/chatflows'
+import credentialsService from '../../services/credentials'
 import textToSpeechService from '../../services/text-to-speech'
 import { databaseEntities } from '../../utils'
 import { getRunningExpressApp } from '../../utils/getRunningExpressApp'
@@ -71,6 +72,9 @@ const generateTextToSpeech = async (req: Request, res: Response) => {
             voice = providerConfig.voice
             model = providerConfig.model
         } else {
+            // This route skips authentication, so a caller-supplied credential must belong to the session's workspace
+            await credentialsService.assertCredentialInWorkspace(bodyCredentialId, req.user?.activeWorkspaceId)
+
             // Use TTS config from request body
             provider = bodyProvider
             credentialId = bodyCredentialId
